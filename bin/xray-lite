@@ -1,0 +1,229 @@
+#!/system/bin/sh
+set -eu
+set -f
+umask 077
+export LC_ALL=C
+
+usage() {
+    printf '%s\n' 'Usage: xray-lite {preflight [profile]|plan|start [profile]|stop|status|check|cleanup|version|logs}'
+}
+
+die() { printf 'xray-lite: %s\n' "$*" >&2; exit 1; }
+
+command=${1:-help}
+case "$command" in
+    help|-h|--help) usage; exit 0 ;;
+    preflight|start) [ "$#" -le 2 ] || { usage >&2; exit 2; } ;;
+    plan|stop|status|check|cleanup|version|logs) [ "$#" -eq 1 ] || { usage >&2; exit 2; } ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+requested_profile=${2:-primary}
+DATA=${XRAY_LITE_HOME:-/data/adb/xray-lite}
+SYSNET=${XRAY_LITE_SYSNET:-/proc/sys/net}
+PROC=${XRAY_LITE_PROC:-/proc}
+RUN=$DATA/run
+STATE=$RUN/lan.conf
+PIDFILE=$RUN/xray.pid
+XRAY=$DATA/core/xray
+XRAY_CONFIG=$RUN/xray.json
+LOG=$RUN/lifecycle.log
+owned_network=no
+
+base=$(CDPATH= cd "$(dirname "$0")/.." && pwd -P) || die 'Cannot resolve CLI path'
+. "$base/lib/ingress/lan.sh"
+. "$base/lib/processing/network.sh"
+. "$base/lib/xray/core.sh"
+
+require_private() {
+    [ ! -L "$1" ] || die "Symbolic link is not allowed: $1"
+    ownership=$(stat -c '%a:%u' "$1" 2>/dev/null) || die "Missing private path: $1"
+    case "|$2|" in *"|$ownership|"*) ;; *) die "Incorrect permissions or owner: $1 (expected $2)" ;; esac
+}
+
+event() {
+    printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >> "$LOG" || die 'Cannot write lifecycle log'
+}
+
+require_tools() {
+    for tool in ip iptables ip6tables iptables-restore ip6tables-restore ss flock setsid pidof ps; do
+        command -v "$tool" >/dev/null 2>&1 || die "Required Android command unavailable: $tool"
+    done
+    verify_legacy
+}
+
+load_saved_network() {
+    require_private "$STATE" '600:0'
+    load_lan "$STATE" yes
+    owned_network=yes
+}
+
+prepare_network() {
+    load_lan "$DATA/lan.conf" no
+    observe_lan
+    check_forwarding
+    requested_network=$(network_settings)
+    if [ -f "$STATE" ]; then
+        load_saved_network
+        [ "$requested_network" = "$(network_settings)" ] ||
+            die 'LAN settings or local addresses changed. Remove the client route and use cleanup before applying the new network'
+    fi
+}
+
+network_preflight() {
+    detect_other_gateway
+    inspect_routes
+    for part in forward4 forward6 listener capture; do firewall "$part" "$1" || die "Cannot use firewall section $part"; done
+    inspect_process
+    case "$process" in
+        foreign) die 'Xray process ownership is uncertain' ;;
+        stopped)
+            if pidof xray >/dev/null 2>&1; then die 'An unmanaged Xray process is running'; fi
+            port_available
+            ;;
+    esac
+}
+
+print_network() {
+    printf 'ingress=lan interface=%s source=%s/32 destination=%s local-subnet=%s\n' "$lan_if" "$lan_client" "$destination" "$lan_subnet"
+    printf 'tproxy=127.0.0.1:%s mark=%s/%s table=%s priority=%s\n' "$proxy_port" "$MARK" "$MARK" "$TABLE" "$PREFERENCE"
+}
+
+start_gateway() {
+    require_tools
+    prepare_network
+    network_preflight inspect
+    if [ "$owned_network" = no ]; then
+        network_settings > "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE" || die 'Cannot save network ownership'
+        owned_network=yes
+    fi
+    firewall forward4 install
+    firewall forward6 install
+    event "Transit protection active on $lan_if (IPv4 and IPv6)"
+    if [ "$process" = running ]; then
+        [ "$active_profile" = "$requested_profile" ] || die "Profile $active_profile is running. Use stop before changing profile"
+    else
+        load_profile "$requested_profile"
+        find_xray
+        test_xray_config
+        render_xray > "$XRAY_CONFIG.tmp" && mv -f "$XRAY_CONFIG.tmp" "$XRAY_CONFIG" || die 'Cannot write private Xray configuration'
+    fi
+    firewall listener install
+    install_routes
+    verify_local_route
+    firewall capture install
+    if [ "$process" = stopped ]; then start_xray; fi
+    listeners_ready || die 'Xray is running without both loopback listeners. Use stop and start to reload it'
+    printf 'running profile=%s interface=%s source=%s\n' "$requested_profile" "$lan_if" "$lan_client"
+}
+
+stop_gateway() {
+    if [ ! -f "$STATE" ]; then
+        [ ! -f "$PIDFILE" ] || die 'Xray PID record exists without network ownership. Inspect it manually'
+        printf '%s\n' 'stopped (no saved routing state)'
+        return
+    fi
+    load_saved_network
+    # A retry repairs an absent guard before withdrawing interception.
+    firewall forward4 install
+    firewall forward6 install
+    stop_xray
+    firewall capture remove
+    remove_routes
+    firewall listener remove
+    event 'Interception removed. Transit protection retained'
+    printf '%s\n' 'stopped (IPv4 and IPv6 transit protection retained)'
+}
+
+cleanup_gateway() {
+    if [ ! -f "$STATE" ]; then
+        [ ! -f "$PIDFILE" ] || die 'Xray PID record exists without network ownership. Inspect it manually'
+        printf '%s\n' 'no saved routing state to clean up'
+        return
+    fi
+    load_saved_network
+    for part in forward4 forward6 listener capture; do firewall "$part" inspect || die "Cannot clean up firewall section $part"; done
+    inspect_routes
+    stop_xray
+    firewall capture remove
+    remove_routes
+    firewall listener remove
+    firewall forward6 remove
+    firewall forward4 remove
+    rm -f "$STATE" || die 'Cannot clear network ownership file'
+    event 'Released owned rules and routes'
+    printf '%s\n' 'cleanup complete (transit protection removed)'
+}
+
+report_status() {
+    inspect_process
+    printf 'xray=%s profile=%s\n' "$process" "${active_profile:--}"
+    if [ ! -f "$STATE" ]; then printf '%s\n' 'network=unconfigured'; return; fi
+    load_saved_network
+    print_network
+    for part in forward4 forward6 listener capture; do
+        if firewall "$part" present; then value=active; else value=inactive-or-drifted; fi
+        printf '%s=%s\n' "$part" "$value"
+    done
+    inspect_routes
+    printf 'policy-rule=%s local-route=%s\n' "$rule_present" "$route_present"
+}
+
+[ "$(id -u)" = 0 ] || die 'Run as root on the Pixel'
+[ -d "$DATA" ] || die "Create the private data directory first: $DATA"
+require_private "$DATA" '700:0'
+if [ -e "$RUN" ] || [ -L "$RUN" ]; then
+    [ -d "$RUN" ] || die "Invalid runtime directory: $RUN"
+    require_private "$RUN" '700:0'
+fi
+
+case "$command" in
+    start|stop|cleanup)
+        if [ "$command" = start ]; then mkdir -p "$RUN" || die 'Cannot create runtime directory'; fi
+        if [ ! -d "$RUN" ]; then printf '%s\n' 'no saved runtime state'; exit 0; fi
+        (
+            flock -n -x 9 || die 'Another xray-lite operation is in progress'
+            case "$command" in
+                start) start_gateway ;;
+                stop) stop_gateway ;;
+                cleanup) cleanup_gateway ;;
+            esac
+        ) 9>> "$RUN/lock"
+        ;;
+    preflight)
+        require_tools
+        prepare_network
+        network_preflight test
+        load_profile "$requested_profile"
+        find_xray
+        test_xray_config
+        print_network
+        printf 'preflight=ok profile=%s\n%s\n' "$profile" "$xray_version"
+        ;;
+    plan)
+        load_lan "$DATA/lan.conf" no
+        observe_lan
+        print_network
+        firewall forward4 plan
+        firewall forward6 plan
+        firewall listener plan
+        printf 'ip -4 route add local 0.0.0.0/0 dev lo table %s\n' "$TABLE"
+        printf 'ip -4 rule add pref %s iif %s fwmark %s/%s lookup %s\n' "$PREFERENCE" "$lan_if" "$MARK" "$MARK" "$TABLE"
+        firewall capture plan
+        ;;
+    status) report_status ;;
+    check)
+        report_status
+        [ "$process" = running ] && [ "$owned_network" = yes ] || die 'Gateway is not running'
+        prepare_network
+        for part in forward4 forward6 listener capture; do firewall "$part" present || die "Firewall section missing or drifted: $part"; done
+        [ "$rule_present/$route_present" = yes/yes ] || die 'TPROXY policy routing is incomplete'
+        verify_local_route
+        listeners_ready || die 'TCP and UDP loopback listeners must both be present'
+        find_xray
+        "$XRAY" run -test -config "$XRAY_CONFIG" >/dev/null 2>&1 || die 'Xray rejected the active configuration'
+        printf '%s\n' 'check=ok (local checks only, VPN egress untested)'
+        ;;
+    version) find_xray; printf '%s\n' "$xray_version" ;;
+    logs) if [ -f "$LOG" ]; then cat "$LOG"; else printf '%s\n' 'No lifecycle events yet'; fi ;;
+esac

@@ -29,6 +29,11 @@ go.work.sum
 # env file
 .env
 
+# Local gateway profiles and runtime files
+/config/private/
+/profiles/
+/run/
+
 # Editor/IDE
 # .idea/
 # .vscode/
