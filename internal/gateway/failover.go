@@ -89,7 +89,7 @@ func (c *controller) saveChain(data []byte) error {
 		return errors.New("VPN chain store is full")
 	}
 	p.Chains[req.Name] = req.Profiles
-	return c.saveProfiles(p)
+	return c.applyProfiles(p)
 }
 
 type failoverEvent struct {
@@ -292,7 +292,7 @@ func (c *controller) resetChain() {
 }
 
 func (c *controller) startHealthCheck(now time.Time) {
-	if c.health != nil || !c.desired || c.suspended || c.guardPending || c.chain == nil ||
+	if c.switching != nil || c.health != nil || !c.desired || c.suspended || c.guardPending || c.chain == nil ||
 		c.waitingNetwork || !c.retryAt.IsZero() || c.pid() == 0 {
 		return
 	}
@@ -304,7 +304,7 @@ func (c *controller) startHealthCheck(now time.Time) {
 		check.cancel()
 		delete(c.auxHealth, index)
 	}
-	socket := probeSocket(c.run, index)
+	socket := c.handlers.socket(c.run, index)
 	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
 	check := &healthCheck{index: index, active: active, child: c.child, cancel: cancel, result: make(chan bool, 1)}
 	c.health = check
@@ -318,7 +318,7 @@ func (c *controller) startHealthCheck(now time.Time) {
 }
 
 func (c *controller) finishHealthCheck(now time.Time, check *healthCheck, healthy bool) bool {
-	if check == nil || c.health != check || c.chain == nil || !c.desired || c.suspended {
+	if check == nil || c.health != check || c.switching != nil || c.chain == nil || !c.desired || c.suspended {
 		return false
 	}
 	check.cancel()
@@ -426,7 +426,7 @@ func (c *controller) startAux(index int, manual bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
 	check := &healthCheck{index: index, manual: manual, child: c.child, cancel: cancel, result: make(chan bool, 1)}
 	c.auxHealth[index] = check
-	socket := probeSocket(c.run, index)
+	socket := c.handlers.socket(c.run, index)
 	go func() {
 		defer cancel()
 		started := time.Now()

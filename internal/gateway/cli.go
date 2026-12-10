@@ -227,6 +227,11 @@ func openController(run string) (*controller, error) {
 
 func (c *controller) execute(req request) (status, bool) {
 	var err error
+	if c.switching != nil && slices.Contains([]string{"start", "restart", "select", "import", "chains", "delete", "clone-profile", "delete-chain", "probe"}, req.Action) {
+		s := c.report()
+		s.OK, s.Message = false, "VPN switch in progress; wait or stop Gateway"
+		return s, false
+	}
 	switch req.Action {
 	case "status":
 	case "preflight":
@@ -294,7 +299,7 @@ func (c *controller) execute(req request) (status, bool) {
 		}
 	}
 	s := c.report()
-	if err == nil && (req.Action == "start" || req.Action == "restart") && s.State != "running" && s.State != "waiting_vpn" {
+	if err == nil && (req.Action == "start" || req.Action == "restart") && !s.Switching && s.State != "running" && s.State != "waiting_vpn" {
 		err = errors.New(s.Message)
 	}
 	if err != nil {

@@ -88,7 +88,6 @@ class MainActivity : ComponentActivity() {
 private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boolean) -> Unit) {
     var screen by remember { mutableStateOf(ScreenState()) }
     var busy by remember { mutableStateOf(false) }
-    var switching by remember { mutableStateOf(false) }
     var initialized by remember { mutableStateOf(false) }
     var confirmation by remember { mutableStateOf<Action?>(null) }
     var page by remember { mutableStateOf("Home") }
@@ -106,25 +105,28 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
         }
     }
 
+    val switching = screen.status?.optBoolean("switching") == true
+
     fun run(action: Action, data: JSONObject? = null, done: (ScreenState) -> Unit = {}) {
         if (busy) return
         val showProgress = action != Action.STATUS && (action != Action.INITIALIZE || !root.hasToken())
         busy = showProgress
-        switching = action == Action.SELECT || action == Action.RESTART || (action == Action.IMPORT && data?.optBoolean("restart") == true)
+        val liveSelect = action == Action.SELECT && screen.status?.has("switching") == true
+        if (liveSelect) data?.put("apply", true)
         scope.launch {
             try {
                 requests.withLock {
                     screen = withContext(Dispatchers.IO) { root.perform(action, data) }
-                    if (action == Action.SELECT && screen.status?.optBoolean("ok") == true && screen.status?.optBoolean("desired_running") == true && screen.status?.optBoolean("selection_pending") == true) {
+                    if (action == Action.SELECT && !liveSelect && screen.status?.optBoolean("ok") == true && screen.status?.optBoolean("desired_running") == true && screen.status?.optBoolean("selection_pending") == true) {
                         screen = withContext(Dispatchers.IO) { root.perform(Action.RESTART) }
                     }
                     done(screen)
                 }
-            } finally { if (showProgress) busy = false; switching = false }
+            } finally { if (showProgress) busy = false }
         }
     }
 
-    LaunchedEffect(lifecycle, page) {
+    LaunchedEffect(lifecycle, page, switching) {
         if (!lifecycle.isAtLeast(Lifecycle.State.STARTED)) return@LaunchedEffect
         if (!initialized) {
             initialized = true
@@ -137,7 +139,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                     screen = withContext(Dispatchers.IO) { root.perform(Action.STATUS) }
                 }
             }
-            delay(7_000)
+            delay(if (switching) 400L else 2_000L)
         }
     }
     val status = screen.status
@@ -265,7 +267,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                         if (switching) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             val amber = androidx.compose.ui.graphics.Color(0xFFE0A040)
                             CircularProgressIndicator(Modifier.size(18.dp), color = amber, strokeWidth = 2.dp)
-                            Text("Switching VPN…", color = amber)
+                            Text("Gateway switching", color = amber)
                         }
                     }
                     if (status != null) {
@@ -277,7 +279,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                             if (running) green else MaterialTheme.colorScheme.outlineVariant)) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Surface(
-                                    onClick = { picker = true },
+                                    onClick = { if (!switching) picker = true },
                                     enabled = !busy,
                                     shape = MaterialTheme.shapes.large,
                                     color = MaterialTheme.colorScheme.surfaceVariant,
@@ -337,19 +339,19 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                                 choice?.let { selected ->
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                         OutlinedButton(onClick = { choice = null }, enabled = !busy, modifier = Modifier.weight(1f)) { Text("Cancel") }
-                                        Button(onClick = { run(Action.SELECT, JSONObject().put("name", selected.first).put("chain", selected.second)) { next -> if (next.status?.optBoolean("ok") == true) choice = null } }, enabled = !busy, modifier = Modifier.weight(1f)) { Text("Apply") }
+                                        Button(onClick = { run(Action.SELECT, JSONObject().put("name", selected.first).put("chain", selected.second)) { next -> if (next.status?.optBoolean("ok") == true) choice = null } }, enabled = !busy && !switching, modifier = Modifier.weight(1f)) { Text("Apply") }
                                     }
                                 }
                                 TrafficPanel(status, null)
                                 if (selectionPending) Text("VPN selection changed. Apply to switch.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
-                        if (desired && selectionPending) {
+                        if (desired && selectionPending && !switching) {
                             OutlinedButton(onClick = { run(Action.RESTART) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Apply VPN selection") }
                         }
                     }
                 }
-                "Profiles" -> if (status != null) Profiles(status, !busy, ::run) else Text("Connect to the local controller to continue.")
+                "Profiles" -> if (status != null) Profiles(status, !busy && !switching, ::run) else Text("Connect to the local controller to continue.")
                 "Settings" -> {
                     Text("Appearance", style = MaterialTheme.typography.titleLarge)
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

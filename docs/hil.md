@@ -228,3 +228,26 @@ python3 scripts/hil-regression.py --recover-vpn-chain \
 ## Модульный Runner
 
 `python3 scripts/hil-regression.py --list` не требует устройства. Фильтры можно заранее проверить командой `python3 scripts/hil-regression.py --list --only reboot_running,reboot_stopped`. Для отдельных запусков используйте `--only reboot_running --disruptive` или `--only reboot_stopped --disruptive`. Доступны также `--group recovery`, `--all` и `--exclude reboot_running,reboot_stopped`. Настройки вне Git хранятся в `~/.config/xray-lite-gateway/hil.json` (`serial`, `expected_egress`, `dns`). CLI имеет приоритет. Каждый модуль `scripts/hil/tests/*.py` объявляет NAME, GROUPS, ORDER, DISRUPTIVE, NEEDS_ROUTE и run_test(ctx). Общий Context обнаруживает окружение один раз, обновляет адрес после сетевых переходов и владеет маршрутами. Перед выбранным сетевым сценарием выполняется baseline. Поддерживается macOS. Визуальный UI и проверка владения режимом Low Latency остаются ручными.
+
+### Автоматические сценарии VPN switching
+
+Используйте тот же USB Pixel, host route и конфигурацию `vpn_chain`. Оба VPN egress должны отличаться друг от друга и от обычного выхода LAN. На Pixel требуется место для трёх временных профилей и трёх цепочек.
+
+```sh
+python3 scripts/hil-regression.py --list --group vpn_switching
+python3 scripts/hil-regression.py --config "$HOME/.config/xray-lite-gateway/hil.json" --group vpn_switching --disruptive
+python3 scripts/hil-regression.py full --config "$HOME/.config/xray-lite-gateway/hil.json" --disruptive
+```
+
+- `vpn_switch_profile_to_chain` проверяет переход на основной канал новой цепочки.
+- `vpn_switch_chain_to_profile` проверяет переход с цепочки на одиночный профиль.
+- `vpn_switch_chain_to_chain` проверяет переход между цепочками с разным порядком каналов.
+- `vpn_switch_profile_to_profile` проверяет переход между одиночными профилями.
+- `vpn_switch_unavailable_target` проверяет отклонение недоступного профиля и полностью недоступной цепочки.
+- `vpn_switch_chain_fallback` проверяет переход на резерв новой цепочки при заблокированном основном канале.
+
+Runner запускает HTTPS и DNS с LAN-клиента каждые 250 мс через preconfigured host route. HTTPS-запросы измеряют IPv4 egress, а DNS проверяет прохождение UDP через тот же шлюз. Runner удерживает TCP-блок нового VLESS endpoint в течение 1,25 с после подтверждения начала переключения или до завершения проверки отказа. Для успешного сценария с доступным основным каналом блок снимается во время пробы. Для выбора резерва и проверки отказа блок сохраняется. Для PASS требуются минимум две успешные пробы каждого протокола в гарантированном интервале подготовки не короче 1 с. Controller должен сообщать прежний рабочий VPN и обе защиты в этом интервале. Успешные HTTPS-запросы показывают только ожидаемые VPN egress. IPv6 проверяется по наличию защитных правил.
+
+Любая ошибка LAN-пробы допустима только в интервале непосредственной смены маршрута. Верхняя граница измеренного разрыва составляет 1,5 с для TCP и UDP. Runner измеряет от запуска последнего успешного запроса до запуска первого успешного запроса после серии ошибок. Предел учитывает 1,2 с таймаута HTTPS и один шаг выборки 250 мс. При отклонении VPN ошибки запросов недопустимы. После завершения Runner сверяет неизменный набор PID Xray, число приватных проверочных входов, outbounds, таблицу и файлы сокетов. JSON-строка `VPN_SWITCH_REPORT` содержит egress, выбор, временные отметки Controller и LAN, результаты каждой пробы, длительность подготовки и всей операции, максимальный разрыв по каждому протоколу, число неожиданных egress и результат очистки.
+
+Каждый сценарий восстанавливает исходный выбор и сохранённый одиночный профиль, `desired_running`, Autostart и сетевую доступность тестовых endpoint, затем удаляет собственные профили и цепочки. При неудачном восстановлении остаётся тот же журнал `hil.json.vpn-rollback.json` для `--recover-vpn-chain`. [Откат по журналу](#автоматические-сценарии-vpn-цепочки)

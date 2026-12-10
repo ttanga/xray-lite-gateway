@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -87,19 +89,46 @@ func xrayCommand(ctx context.Context, binary string, config []byte, args ...stri
 	return cmd
 }
 
-func (c *controller) startXray(config []byte, sockets []string) (*child, error) {
-	// The Controller holds the process lock and reuses these paths only when
-	// its previous child has exited. SIGKILL can leave sockets behind.
-	for _, socket := range sockets {
-		info, err := os.Lstat(socket)
-		switch {
-		case err == nil && info.Mode()&os.ModeSocket != 0:
-			if err := os.Remove(socket); err != nil {
-				return nil, errors.New("cannot remove stale Xray socket")
-			}
-		case !errors.Is(err, os.ErrNotExist):
-			return nil, errors.New("unsafe Xray socket")
+var xraySocketName = regexp.MustCompile(`^(route|health-([01]-)?[0-9]{1,2})\.sock(\.lock)?$`)
+
+func (c *controller) clearXraySockets() error {
+	entries, err := os.ReadDir(c.run)
+	if err != nil {
+		return errors.New("cannot inspect Xray runtime sockets")
+	}
+	for _, entry := range entries {
+		if name := entry.Name(); xraySocketName.MatchString(name) {
+			err = errors.Join(err, clearXraySocket(filepath.Join(c.run, strings.TrimSuffix(name, ".lock"))))
 		}
+	}
+	return err
+}
+
+func clearXraySocket(path string) error {
+	for _, file := range []struct {
+		path string
+		mode os.FileMode
+	}{{path, os.ModeSocket | 0600}, {path + ".lock", 0600}} {
+		if _, err := os.Lstat(file.path); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		check := private(file.path, file.mode)
+		if check != nil && file.path == path {
+			// The process can die after bind and before chmod(0600).
+			check = private(file.path, os.ModeSocket|0700)
+		}
+		if check != nil || os.Remove(file.path) != nil {
+			return errors.New("cannot remove unsafe or stale Xray socket or lock")
+		}
+	}
+	return nil
+}
+
+func (c *controller) startXray(config []byte) (*child, error) {
+	// We own the controller lock and the previous child is gone. SIGKILL can
+	// leave sockets from either set behind.
+	if err := c.clearXraySockets(); err != nil {
+		return nil, err
 	}
 	child, err := startChild(xrayCommand(context.Background(), c.xray, config, "run", "-config", "stdin:"))
 	if err != nil {

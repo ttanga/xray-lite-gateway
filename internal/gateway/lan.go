@@ -439,6 +439,11 @@ func checkConflicts(xray string, ownedXray int) error {
 			(f[1] == "sh" && len(f) > 3 && legacyProcess.MatchString(f[3])) {
 			return fmt.Errorf("Pixel Gateway is active")
 		}
+		// The installed binary also acts as a client of the private Xray API.
+		// These short-lived commands never run an Xray instance or a listener.
+		if len(f) > 3 && f[2] == xray && f[3] == "api" {
+			continue
+		}
 		if pid != ownedXray && (f[1] == "xray" || strings.HasSuffix(f[2], "/xray")) {
 			path := "/proc/" + f[0] + "/exe"
 			executable, err := os.Readlink(path)

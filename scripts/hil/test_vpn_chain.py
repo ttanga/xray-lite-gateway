@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hil.context import Context
-from hil.tests import vpn_chain_failover, vpn_chain_restart_cleanup
+from hil.tests import vpn_chain_failover, vpn_chain_restart_cleanup, vpn_switching
 from hil.vpn_chain import CHAIN, CREATE, HOOK, VPNFirewall, VpnChain, early_standby, verify_prepared_failover
 from hil.vpn_session import VPNSession, read_rollback
 
@@ -193,7 +193,8 @@ class RunnerTest(unittest.TestCase):
                 import hil.tests.baseline as legacy
                 only_these = {legacy.NAME, vpn_chain_failover.NAME, vpn_chain_restart_cleanup.NAME}
                 other = [p.stem for p in (Path(self.runner.__file__).parent / "hil/tests").glob("*.py")
-                         if not p.name.startswith("_") and p.stem not in only_these]
+                         if not p.name.startswith("_") and p.stem not in only_these | {"vpn_switching"}]
+                other += [scenario.NAME for scenario in vpn_switching.SCENARIOS]
                 self.assertEqual(self.main("full", "--disruptive", "--exclude", ",".join(other)), 0)
             baseline.assert_called_once()
             self.assertIn("SKIP vpn_chain_failover (vpn_chain config required)", self.out.getvalue())
@@ -316,6 +317,7 @@ class SessionTest(unittest.TestCase):
             raise subprocess.TimeoutExpired(command, 1)
         return {
             "active_chain": self.active_chain, "active_profile": self.active_profile,
+            "stored_profile": self.active_profile or "primary", "switching": False,
             "running_chain": self.running_chain, "running_profile": self.running_profile,
             "profiles": list(self.profiles), "chains": self.chains.copy(), "desired_running": self.desired,
             "profile_servers": {name: endpoint[0] for name, endpoint in self.profiles.items()},
@@ -370,6 +372,23 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(self.firewall.rules, [FOREIGN])
         self.assertEqual(self.running_chain, "original")
         self.assertEqual(self.events[len(events):], ["select", "restart", "configure", "delete-chain", "delete", "delete"])
+        self.assertFalse(session.path.exists())
+
+    def test_switching_rollback_removes_all_journaled_objects(self):
+        self.xl("stop")
+        status = self.xl("status")
+        session = VPNSession.begin(self.ctx, self.source, status, switching=True)
+        session.prepare(self.source)
+        _primary, _backup, blocked = session.endpoints
+        session.firewall.block(blocked)
+        self.xl("select", json.dumps({"name": blocked.profile, "chain": False}))
+        saved = read_rollback(session.path)
+        with redirect_stdout(io.StringIO()):
+            VPNSession(self.ctx, session.path, saved).close()
+        self.assertEqual(set(self.profiles), {"primary", "backup"})
+        self.assertEqual(set(self.chains), {"original"})
+        self.assertEqual((self.active_chain, self.active_profile), ("original", ""))
+        self.assertEqual(self.firewall.rules, [FOREIGN])
         self.assertFalse(session.path.exists())
 
     def test_restores_original_single_profile_and_stopped_gateway(self):
