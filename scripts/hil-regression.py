@@ -10,10 +10,12 @@ import sys
 import time
 
 p = argparse.ArgumentParser(description=__doc__)
-p.add_argument("mode", choices=["quick", "full"], default="full", nargs="?")
+p.add_argument("mode", choices=["quick", "full", "recovery"], default="full", nargs="?")
 p.add_argument("--serial", default="27081JEGR16707")
 p.add_argument("--egress", required=True)
 p.add_argument("--dns", default="104.20.23.154,172.66.147.243")
+p.add_argument("--only", choices=["watchdog", "stop-start", "controller-crash", "activity", "own-traffic", "autostart", "wifi-recovery", "reboot", "shutdown"])
+p.add_argument("--disruptive", action="store_true", help="Permit Wi-Fi changes and reboot on USB test device")
 a = p.parse_args()
 target = "1.1.1.1"
 base = "/data/adb/xray-lite/product/bin/"
@@ -161,6 +163,115 @@ def controller_crash():
     ready()
     traffic()
 
+def wait_for(fn, seconds, label):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if fn():
+            return
+        time.sleep(2)
+    raise RuntimeError("FAIL: timeout: " + label)
+
+def configure_autostart(enabled):
+    settings = xl("status")["settings"]
+    settings["autostart"] = enabled
+    xl("configure", json.dumps(settings))
+    require(xl("status")["settings"]["autostart"] == enabled, "FAIL: autostart setting")
+
+def refresh_route():
+    global hop, owned
+    new = str(ipaddress.IPv4Address(xl("status")["lan"]["address"]))
+    if new != hop:
+        require(owned, "INVALID: Pixel IP changed; existing route is not owned by runner")
+        verify()
+        run("sudo", "-n", "route", "-n", "delete", "-inet", "-host", target, hop)
+        owned = False
+        hop = new
+    prepare()
+
+def activity():
+    before = (pid("xray-lite"), pid("xray"))
+    run(*adb, "shell", "am", "force-stop", "org.xraylite.gateway")
+    time.sleep(5)
+    require(before == (pid("xray-lite"), pid("xray")), "FAIL: app stop affected daemon")
+    traffic()
+
+def own_traffic():
+    def probe():
+        root("ping -c 2 -W 3 1.1.1.1")
+    probe()
+    xl("stop")
+    guards()
+    probe()
+    xl("start")
+    ready()
+    traffic()
+
+def autostart():
+    configure_autostart(True)
+    old = pid("xray-lite")
+    require(old.isdigit() and root("readlink /proc/" + old + "/exe") == base + "xray-lite", "INVALID: controller identity")
+    root("kill -9 " + old)
+    wait_for(lambda: bool(pid("xray-lite")) and pid("xray-lite") != old and bool(pid("xray")), 90, "autostart processes")
+    ready()
+    refresh_route()
+    traffic()
+    configure_autostart(False)
+
+def wifi_recovery():
+    require(a.disruptive, "INVALID: --disruptive required")
+    require(":" not in a.serial, "INVALID: USB ADB required")
+    root("svc wifi disable")
+    try:
+        wait_for(lambda: xl("status").get("waiting_network"), 60, "waiting network")
+        guards()
+    finally:
+        root("svc wifi enable")
+    ready()
+    refresh_route()
+    traffic()
+
+def boot():
+    old = root("cat /proc/sys/kernel/random/boot_id")
+    run(*adb, "reboot")
+    run(*adb, "wait-for-device", timeout=180)
+    def booted():
+        r = run(*adb, "shell", "getprop", "sys.boot_completed", check=False)
+        return r.returncode == 0 and r.stdout.strip() == "1" and root("cat /proc/sys/kernel/random/boot_id") != old
+    wait_for(booted, 180, "Android boot")
+
+def reboot_test():
+    require(a.disruptive and ":" not in a.serial, "INVALID: USB and --disruptive required")
+    configure_autostart(True)
+    boot()
+    wait_for(lambda: bool(pid("xray-lite")) and bool(pid("xray")), 90, "boot running processes")
+    ready()
+    refresh_route()
+    traffic()
+    xl("stop")
+    boot()
+    wait_for(lambda: bool(pid("xray-lite")), 90, "boot stopped controller")
+    time.sleep(35)
+    require(not pid("xray"), "FAIL: Xray started after stopped boot")
+    guards()
+    require(not xl("status")["desired_running"], "FAIL: stopped intent lost")
+    xl("start")
+    ready()
+    refresh_route()
+    traffic()
+    configure_autostart(False)
+
+def shutdown_test():
+    configure_autostart(True)
+    xl("shutdown")
+    time.sleep(35)
+    require(not pid("xray-lite") and not pid("xray"), "FAIL: administrative pause ignored")
+    guards()
+    traffic(True)
+    xl("start")
+    ready()
+    traffic()
+    configure_autostart(False)
+
 try:
     require(sys.platform == "darwin", "INVALID: macOS required")
     ipaddress.IPv4Address(a.egress)
@@ -179,11 +290,20 @@ try:
     step("route preparation", prepare)
     step("TCP/UDP baseline", traffic)
     step("API authentication", api)
-    if a.mode == "full":
-        step("Xray watchdog", watchdog)
-        step("Stop / Kill Switch / Start", stop_start)
-        step("Controller crash / recovery", controller_crash)
-    print("SKIP: reboot, Wi-Fi loss, autostart-on, IPv6 independent DROP, Low Latency, UI")
+    tests = {"watchdog": watchdog, "stop-start": stop_start, "controller-crash": controller_crash,
+             "activity": activity, "own-traffic": own_traffic, "autostart": autostart,
+             "wifi-recovery": wifi_recovery, "reboot": reboot_test, "shutdown": shutdown_test}
+    selected = ([a.only] if a.only else [] if a.mode == "quick" else
+                ["watchdog", "controller-crash", "autostart", "wifi-recovery", "reboot"] if a.mode == "recovery"
+                else list(tests))
+    for name in selected:
+        if name in ("wifi-recovery", "reboot") and not a.disruptive:
+            if a.only:
+                raise RuntimeError("INVALID: --disruptive required")
+            print("SKIP:", name, "(requires --disruptive)", flush=True)
+            continue
+        step(name, tests[name])
+    print("SKIP: IPv6 independent DROP, Low Latency, visual UI, own IPv6/HTTPS")
     print("ALL SELECTED CHECKS PASSED", flush=True)
 except (Exception, KeyboardInterrupt) as e:
     print("STOP:", stage, str(e), file=sys.stderr)
