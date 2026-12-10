@@ -3,6 +3,8 @@ package org.xraylite.gateway
 import android.os.Bundle
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.VpnKey
@@ -267,13 +269,48 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                         OutlinedCard(Modifier.fillMaxWidth(), border = androidx.compose.foundation.BorderStroke(1.dp,
                             if (running) green else MaterialTheme.colorScheme.outlineVariant)) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { picker = true }, verticalAlignment = Alignment.CenterVertically) {
-                                    Text(choice?.first ?: shownChain.ifBlank { shownProfile }.ifBlank { "None" }, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                                    Text(if (choice?.second ?: shownChain.isNotBlank()) "VPN chain" else "VPN profile", style = MaterialTheme.typography.bodyMedium)
-                                    Icon(Icons.Filled.ExpandMore, "Choose VPN")
-                                    DropdownMenu(expanded = picker, onDismissRequest = { picker = false }) {
-                                        for (name in status.optJSONArray("profiles").strings()) DropdownMenuItem(text = { Text(name) }, onClick = { choice = if (activeChain.isBlank() && name == active) null else name to false; picker = false })
-                                        for (name in status.optJSONObject("chains")?.keys()?.asSequence()?.sorted()?.toList().orEmpty()) DropdownMenuItem(text = { Text("$name · Chain") }, onClick = { choice = if (name == activeChain) null else name to true; picker = false })
+                                Surface(
+                                    onClick = { picker = true },
+                                    enabled = !busy,
+                                    shape = MaterialTheme.shapes.large,
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(choice?.first ?: shownChain.ifBlank { shownProfile }.ifBlank { "Choose VPN" }, modifier = Modifier.weight(1f, fill = false), style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onSurface)
+                                            Icon(Icons.Filled.ExpandMore, "Choose VPN", modifier = Modifier.size(28.dp))
+                                        }
+                                        Text(if (choice?.second ?: shownChain.isNotBlank()) "VPN chain" else "VPN profile", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                if (picker) {
+                                    ModalBottomSheet(onDismissRequest = { picker = false }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+                                        Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            Text("Choose VPN", style = MaterialTheme.typography.headlineSmall)
+                                            Text("VPN profiles", style = MaterialTheme.typography.titleMedium)
+                                            for (name in status.optJSONArray("profiles").strings()) {
+                                                val selected = choice?.let { !it.second && it.first == name } ?: (activeChain.isBlank() && name == active)
+                                                VpnChoiceCard(name, false, selected, status, listOf(name)) {
+                                                    choice = if (activeChain.isBlank() && name == active) null else name to false
+                                                    picker = false
+                                                }
+                                            }
+                                            val chains = status.optJSONObject("chains")
+                                            val chainNames = chains?.keys()?.asSequence()?.sorted()?.toList().orEmpty()
+                                            if (chainNames.isNotEmpty()) {
+                                                Spacer(Modifier.height(4.dp))
+                                                Text("VPN chains", style = MaterialTheme.typography.titleMedium)
+                                                for (name in chainNames) {
+                                                    val selected = choice?.let { it.second && it.first == name } ?: (name == activeChain)
+                                                    VpnChoiceCard(name, true, selected, status, chains?.optJSONArray(name).strings()) {
+                                                        choice = if (name == activeChain) null else name to true
+                                                        picker = false
+                                                    }
+                                                }
+                                            }
+                                            Spacer(Modifier.height(20.dp))
+                                        }
                                     }
                                 }
                                 val previewChain = choice?.let { if (it.second) it.first else "" } ?: shownChain
@@ -743,5 +780,37 @@ private fun TrafficPanel(status: JSONObject, profile: String?) {
         val ok = it.optLong("ok")
         Text("Checks: $ok successful / ${it.optLong("failed")} failed")
         if (ok > 0) Text("Average latency: ${it.optLong("total_ms") / ok} ms")
+    }
+}
+
+@Composable
+private fun VpnChoiceCard(name: String, chain: Boolean, selected: Boolean, status: JSONObject, members: List<String>, onClick: () -> Unit) {
+    val green = androidx.compose.ui.graphics.Color(0xFF48B981)
+    OutlinedCard(onClick = onClick, modifier = Modifier.fillMaxWidth(),
+        border = androidx.compose.foundation.BorderStroke(if (selected) 2.dp else 1.dp, if (selected) green else MaterialTheme.colorScheme.outlineVariant)) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Icon(if (chain) Icons.Filled.Link else Icons.Filled.VpnKey, null, tint = if (selected) green else MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                if (selected) Icon(Icons.Filled.CheckCircle, "Selected", tint = green)
+            }
+            for ((index, member) in members.withIndex()) {
+                val health = status.optJSONObject("profile_health")?.optString(member)
+                val color = when (health) {
+                    "available" -> green
+                    "unavailable" -> MaterialTheme.colorScheme.error
+                    "checking" -> androidx.compose.ui.graphics.Color(0xFFE0A040)
+                    else -> MaterialTheme.colorScheme.outline
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(color = color, shape = CircleShape, modifier = Modifier.size(8.dp)) {}
+                    Column(Modifier.weight(1f)) {
+                        if (chain) Text("${index + 1}. $member", style = MaterialTheme.typography.bodyMedium)
+                        Text(status.optJSONObject("profile_servers")?.optString(member).orEmpty(), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    ProfileLatency(status, member)
+                }
+            }
+        }
     }
 }
