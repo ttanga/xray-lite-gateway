@@ -161,8 +161,9 @@ func (c *controller) attemptStart(now time.Time) error {
 		c.failure = ""
 		c.waitingNetwork = false
 		if chain := c.chain; chain != nil && chain.transition != "" {
-			c.recordFailover(now, chain.names[chain.active], chain.transition)
+			c.recordFailover(now, chain.names[chain.active], chain.transition, chain.transitionPreparedAt)
 			chain.transition = ""
+			chain.transitionPreparedAt = nil
 		}
 	}
 	return err
@@ -203,6 +204,12 @@ func (c *controller) maintain(now time.Time, sample bool, previous status) bool 
 	}
 	if !c.desired {
 		return sample && c.maintainStoppedGuards(previous)
+	}
+	if c.hilCleanupFailed {
+		failure := c.failure
+		changed := sample && c.maintainStoppedGuards(previous)
+		c.failure = failure
+		return changed
 	}
 	if c.pid() != 0 && now.Sub(c.startedAt) >= time.Minute && c.retryAt.IsZero() {
 		c.backoff = 0

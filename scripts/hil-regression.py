@@ -7,10 +7,28 @@ from pathlib import Path
 import signal
 import sys
 import time
-from hil.context import Context
+from hil.context import Context, defer_interrupts
+from hil.vpn_chain import VpnChain, verify_usb
+from hil.vpn_session import VPNSession, read_rollback, rollback_path
 
 def interrupt(signum, _frame):
     raise KeyboardInterrupt(signal.Signals(signum).name)
+
+def recover(args):
+    path = args.recover_vpn_chain
+    try:
+        with defer_interrupts():
+            data = read_rollback(path)
+            if args.serial and args.serial != data["serial"]:
+                raise RuntimeError("--serial differs from rollback record")
+            args.serial = data["serial"]
+            verify_usb(args.serial)
+            VPNSession(Context(args), path, data).close()
+    except (Exception, KeyboardInterrupt) as e:
+        print(f"VPN chain recovery failed for {path}: {e}", file=sys.stderr)
+        return 1
+    print(f"VPN chain rollback completed: {path}", flush=True)
+    return 0
 
 def main():
     tests = {}
@@ -33,7 +51,13 @@ def main():
     p.add_argument("--egress")
     p.add_argument("--dns")
     p.add_argument("--disruptive", action="store_true")
+    p.add_argument("--recover-vpn-chain", type=Path, metavar="JOURNAL",
+                   help="finish a recorded VPN chain rollback without running scenarios")
     a = p.parse_args()
+    if a.recover_vpn_chain:
+        if a.list or a.only or a.group or a.all or a.exclude or a.mode != "full":
+            p.error("--recover-vpn-chain must be used without scenario selection")
+        return recover(a)
     ordered = sorted(tests.values(), key=lambda t: (t.ORDER, t.NAME))
     only = a.only.split(",") if a.only else []
     exclude = a.exclude.split(",") if a.exclude else []
@@ -53,12 +77,25 @@ def main():
         p.error("--disruptive required")
     config = json.loads(a.config.read_text()) if a.config.exists() else {}
     a.serial = a.serial or config.get("serial", "27081JEGR16707")
-    a.egress = a.egress or config.get("expected_egress")
+    pending = rollback_path(a.config)
+    if pending.exists() or pending.is_symlink():
+        p.error(f"VPN chain rollback pending; use --recover-vpn-chain '{pending}'")
+    chain_selected = any(getattr(t, "NEEDS_VPN_CHAIN", False) for t in selected)
+    a.vpn_chain = None
+    if chain_selected and a.disruptive:
+        if "vpn_chain" in config:
+            try:
+                a.vpn_chain = VpnChain.from_config(config, a.serial)
+            except (KeyError, TypeError, ValueError, RuntimeError) as e:
+                p.error(f"invalid vpn_chain config: {e}")
+        elif only or group == "vpn-chain":
+            p.error("VPN chain scenarios require vpn_chain config")
+    a.egress = a.egress or config.get("expected_egress") or (a.vpn_chain.primary.egress if a.vpn_chain else None)
     a.dns = a.dns or config.get("dns", "104.20.23.154,172.66.147.243")
     if not a.egress:
         p.error("--egress or expected_egress in config required")
     ctx = Context(a)
-    signal.signal(signal.SIGTERM, interrupt)
+    handlers = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
     stage = "environment"
     failed = False
     passed = skipped = 0
@@ -70,9 +107,15 @@ def main():
                 print("SKIP", stage, "(--disruptive required)", flush=True)
                 skipped += 1
                 continue
+            if getattr(t, "NEEDS_VPN_CHAIN", False) and not a.vpn_chain:
+                print("SKIP", stage, "(vpn_chain config required)", flush=True)
+                skipped += 1
+                continue
             start = time.monotonic()
             ctx.scenario = stage
             print("START", stage, flush=True)
+            if getattr(t, "NEEDS_VPN_CHAIN", False):
+                ctx.prepare_vpn_chain()
             if t.NEEDS_ROUTE:
                 ctx.prepare_test_route()
                 if t.NAME != "baseline":
@@ -85,10 +128,14 @@ def main():
         failed = True
     finally:
         try:
-            ctx.close()
+            with defer_interrupts():
+                ctx.close()
         except (Exception, KeyboardInterrupt) as e:
             print("Cleanup:", e, file=sys.stderr)
             failed = True
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
     print(f"PASS={passed} SKIP={skipped} FAILED={int(failed)}")
     return int(failed)
 

@@ -204,6 +204,7 @@ func controllerLoop(c *controller, queue <-chan operation, ticks <-chan time.Tim
 			changed := c.maintain(now, sample, snapshot)
 			auxChanged := c.collectAux(now)
 			statsChanged := c.pollTraffic(now)
+
 			c.startHealthCheck(now)
 			if statsChanged || auxChanged || changed || lastRetry != c.retryAt || lastFailure != c.failure || snapshot.PID != c.pid() {
 				snapshot = c.report()

@@ -13,12 +13,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sync"
 	"strings"
-	"unicode"
-	"unicode/utf8"
+	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -54,9 +54,10 @@ func (p Profiles) validateChain(name string, members []string) error {
 
 func (c *controller) saveChain(data []byte) error {
 	var req struct {
-		Name     string   `json:"name"`
-		OriginalName string `json:"original_name,omitempty"`
-		Profiles []string `json:"profiles"`
+		Name         string   `json:"name"`
+		Profiles     []string `json:"profiles"`
+		CreateOnly   bool     `json:"create_only,omitempty"`
+		OriginalName string   `json:"original_name,omitempty"`
 	}
 	if err := decode(data, &req); err != nil {
 		return err
@@ -71,10 +72,18 @@ func (c *controller) saveChain(data []byte) error {
 	if p.Chains == nil {
 		p.Chains = make(map[string][]string)
 	}
+	if req.CreateOnly && p.Chains[req.Name] != nil {
+		return errors.New("VPN chain already exists")
+	}
 	if req.OriginalName != "" && req.OriginalName != req.Name {
-		if p.Chains[req.OriginalName] == nil || p.Chains[req.Name] != nil { return errors.New("original chain missing or new name already exists") }
+		if p.Chains[req.OriginalName] == nil || p.Chains[req.Name] != nil {
+			return errors.New("original chain missing or new name already exists")
+		}
 		delete(p.Chains, req.OriginalName)
-		if p.ActiveChain == req.OriginalName { p.ActiveChain = req.Name }
+		if p.ActiveChain == req.OriginalName {
+			p.ActiveChain = req.Name
+		}
+
 	}
 	if p.Chains[req.Name] == nil && len(p.Chains) >= 32 {
 		return errors.New("VPN chain store is full")
@@ -84,41 +93,44 @@ func (c *controller) saveChain(data []byte) error {
 }
 
 type failoverEvent struct {
-	Time    time.Time `json:"time"`
-	Chain   string    `json:"chain"`
-	Profile string    `json:"profile,omitempty"`
-	Reason  string    `json:"reason"`
+	Time       time.Time  `json:"time"`
+	Chain      string     `json:"chain"`
+	Profile    string     `json:"profile,omitempty"`
+	Reason     string     `json:"reason"`
+	PreparedAt *time.Time `json:"prepared_at,omitempty"`
 }
 
-func (c *controller) recordFailover(now time.Time, profile, reason string) {
+func (c *controller) recordFailover(now time.Time, profile, reason string, preparedAt *time.Time) {
 	if len(c.failoverEvents) == eventLimit {
 		copy(c.failoverEvents, c.failoverEvents[1:])
 		c.failoverEvents = c.failoverEvents[:eventLimit-1]
 	}
-	c.failoverEvents = append(c.failoverEvents, failoverEvent{now.UTC(), c.chain.name, profile, reason})
+	c.failoverEvents = append(c.failoverEvents, failoverEvent{now.UTC(), c.chain.name, profile, reason, preparedAt})
 }
 
 // chainRun is a snapshot of the selection when the Gateway starts. active is
 // the profile approved for traffic, or -1 while searching behind both guards.
 type chainRun struct {
-	name        string
-	names       []string
-	profiles    []Profile
-	active      int
-	applied     int
-	lost        int
-	failures    int
-	successes   []int
-	results []string
-	checked []time.Time
-	latencyMS []int64
-	prepared []time.Time
-	cursor      int
-	left        int
-	priorityDue bool
-	exhausted   bool
-	nextAt      time.Time
-	transition  string
+	name                 string
+	names                []string
+	profiles             []Profile
+	active               int
+	applied              int
+	lost                 int
+	failures             int
+	successes            []int
+	results              []string
+	checked              []time.Time
+	probeKinds           []string
+	prepared             []time.Time
+	cursor               int
+	left                 int
+	priorityDue          bool
+	exhausted            bool
+	nextAt               time.Time
+	transition           string
+	transitionPreparedAt *time.Time
+	latencyMS            []int64
 }
 
 func newChainRun(p Profiles) *chainRun {
@@ -138,7 +150,9 @@ func (chain *chainRun) resetHealth() {
 	clear(chain.successes)
 	chain.results = make([]string, len(chain.names))
 	chain.checked = make([]time.Time, len(chain.names))
+	chain.probeKinds = make([]string, len(chain.names))
 	chain.latencyMS = make([]int64, len(chain.names))
+
 	chain.prepared = make([]time.Time, len(chain.names))
 }
 
@@ -169,6 +183,7 @@ func (chain *chainRun) activate(now time.Time, index int, reason string) {
 	chain.active, chain.lost, chain.failures, chain.cursor = index, -1, 0, 0
 	chain.priorityDue, chain.exhausted = false, false
 	chain.nextAt, chain.transition = now.Add(healthInterval), reason
+	chain.transitionPreparedAt = nil
 	clear(chain.successes)
 }
 
@@ -187,13 +202,15 @@ func (c *controller) applyProbe(now time.Time, index int, traffic, healthy bool)
 			chain.priorityDue = chain.active > 0
 			return false
 		}
-		c.recordFailover(now, chain.names[index], "profile_failed")
+		c.recordFailover(now, chain.names[index], "profile_failed", nil)
 		chain.active, chain.lost, chain.nextAt = -1, index, now
 		chain.cursor, chain.left = (index+1)%len(chain.names), len(chain.names)-1
 		clear(chain.successes)
-		for i := index+1; i < len(chain.names); i++ {
+		for i := index + 1; i < len(chain.names); i++ {
 			if !chain.prepared[i].IsZero() && now.Sub(chain.prepared[i]) <= healthInterval {
 				chain.activate(now, i, "failover")
+				preparedAt := chain.prepared[i].UTC()
+				chain.transitionPreparedAt = &preparedAt
 				break
 			}
 		}
@@ -235,26 +252,29 @@ func (c *controller) applyProbe(now time.Time, index int, traffic, healthy bool)
 
 func (c *controller) exhaustChain(now time.Time) {
 	if !c.chain.exhausted {
-		c.recordFailover(now, "", "exhausted")
+		c.recordFailover(now, "", "exhausted", nil)
 		c.chain.exhausted = true
 	}
 	c.chain.nextAt = now.Add(healthInterval)
 }
 
 type healthCheck struct {
-	index  int
-	active bool
+	index      int
+	active     bool
 	background bool
-	manual bool
-	child  *child
-	cancel context.CancelFunc
-	result chan bool
-	latencyMS int64
+	manual     bool
+	child      *child
+	cancel     context.CancelFunc
+	result     chan bool
+	latencyMS  int64
 }
 
 func (c *controller) cancelAux(preparationOnly bool) {
 	for i, check := range c.auxHealth {
-		if !preparationOnly || !check.manual { check.cancel(); delete(c.auxHealth, i) }
+		if !preparationOnly || !check.manual {
+			check.cancel()
+			delete(c.auxHealth, i)
+		}
 	}
 }
 
@@ -277,8 +297,13 @@ func (c *controller) startHealthCheck(now time.Time) {
 		return
 	}
 	index, active, ready := c.chain.nextProbe(now)
-	if !ready { return }
-	if check := c.auxHealth[index]; check != nil { check.cancel(); delete(c.auxHealth, index) }
+	if !ready {
+		return
+	}
+	if check := c.auxHealth[index]; check != nil {
+		check.cancel()
+		delete(c.auxHealth, index)
+	}
 	socket := probeSocket(c.run, index)
 	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
 	check := &healthCheck{index: index, active: active, child: c.child, cancel: cancel, result: make(chan bool, 1)}
@@ -301,19 +326,28 @@ func (c *controller) finishHealthCheck(now time.Time, check *healthCheck, health
 	if c.waitingNetwork || !c.retryAt.IsZero() || check.child != c.child || !check.child.running() {
 		return false
 	}
-	c.recordHealth(now, check.index, healthy)
-	if healthy { c.chain.latencyMS[check.index] = check.latencyMS } else { c.chain.latencyMS[check.index] = 0 }
+	kind := "candidate"
+	if check.active {
+		kind = "active"
+	}
+	c.recordHealth(now, check.index, kind, healthy)
+	if healthy {
+		c.chain.latencyMS[check.index] = check.latencyMS
+	} else {
+		c.chain.latencyMS[check.index] = 0
+	}
 	c.countCheck(c.chain.names[check.index], healthy, check.latencyMS)
-	exhausted := c.chain.exhausted
+
 	changed := c.applyProbe(now, check.index, check.active, healthy)
 	if check.active && !healthy && c.chain.active >= 0 && c.chain.failures > 0 {
-		for i := c.chain.active+1; i < len(c.chain.names); i++ { c.startAux(i, false) }
+		for i := c.chain.active + 1; i < len(c.chain.names); i++ {
+			c.startAux(i, false)
+		}
 	}
 	if changed {
 		_ = c.attemptStart(now)
 		return true
 	}
-	_ = exhausted
 	return true
 }
 
@@ -372,22 +406,31 @@ func probeHTTPS(ctx context.Context, socket, target string, roots *x509.CertPool
 	return response.StatusCode == http.StatusNoContent
 }
 
-func (c *controller) recordHealth(now time.Time, index int, healthy bool) {
+func (c *controller) recordHealth(now time.Time, index int, kind string, healthy bool) {
 	c.chain.checked[index] = now.UTC()
-	if healthy { c.chain.results[index] = "available" } else { c.chain.results[index] = "unavailable" }
+	c.chain.probeKinds[index] = kind
+	if healthy {
+		c.chain.results[index] = "available"
+	} else {
+		c.chain.results[index] = "unavailable"
+	}
 }
 
 func (c *controller) startAux(index int, manual bool) {
-	if c.auxHealth == nil { c.auxHealth = make(map[int]*healthCheck) }
-	if c.auxHealth[index] != nil || (c.health != nil && c.health.index == index) { return }
+	if c.auxHealth == nil {
+		c.auxHealth = make(map[int]*healthCheck)
+	}
+	if c.auxHealth[index] != nil || (c.health != nil && c.health.index == index) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
-	check := &healthCheck{index:index, manual:manual, child:c.child, cancel:cancel, result:make(chan bool,1)}
+	check := &healthCheck{index: index, manual: manual, child: c.child, cancel: cancel, result: make(chan bool, 1)}
 	c.auxHealth[index] = check
-	socket := probeSocket(c.run,index)
-	go func(){
+	socket := probeSocket(c.run, index)
+	go func() {
 		defer cancel()
 		started := time.Now()
-		healthy := probeHTTPS(ctx,socket,healthURL,healthRoots())
+		healthy := probeHTTPS(ctx, socket, healthURL, healthRoots())
 		check.latencyMS = max(1, time.Since(started).Milliseconds())
 		check.result <- healthy
 	}()
@@ -398,14 +441,29 @@ func (c *controller) collectAux(now time.Time) bool {
 	for i, check := range c.auxHealth {
 		select {
 		case healthy := <-check.result:
-			delete(c.auxHealth,i)
+			delete(c.auxHealth, i)
 			check.cancel()
-			if c.chain == nil || check.child != c.child || !check.child.running() || c.waitingNetwork { continue }
-			c.recordHealth(now,i,healthy)
-			if healthy { c.chain.latencyMS[i] = check.latencyMS } else { c.chain.latencyMS[i] = 0 }
+			if c.chain == nil || check.child != c.child || !check.child.running() || c.waitingNetwork {
+				continue
+			}
+			kind := "standby"
+			if check.manual {
+				kind = "manual"
+			}
+			c.recordHealth(now, i, kind, healthy)
+			if healthy {
+				c.chain.latencyMS[i] = check.latencyMS
+			} else {
+				c.chain.latencyMS[i] = 0
+			}
 			c.countCheck(c.chain.names[i], healthy, check.latencyMS)
+
 			if !check.manual && c.chain.failures > 0 && i > c.chain.active {
-				if healthy { c.chain.prepared[i] = now } else { c.chain.prepared[i] = time.Time{} }
+				if healthy {
+					c.chain.prepared[i] = now
+				} else {
+					c.chain.prepared[i] = time.Time{}
+				}
 			}
 			changed = true
 		default:
@@ -415,11 +473,19 @@ func (c *controller) collectAux(now time.Time) bool {
 }
 
 func (c *controller) manualProbe(data []byte) error {
-	var req struct { Name string `json:"name"` }
-	if err := decode(data,&req); err != nil { return err }
-	if c.chain == nil || c.pid() == 0 || c.waitingNetwork || !c.desired { return errors.New("Start a chain containing this profile to check it") }
-	i := slices.Index(c.chain.names,req.Name)
-	if i < 0 { return errors.New("Profile is outside the running chain") }
-	c.startAux(i,true)
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := decode(data, &req); err != nil {
+		return err
+	}
+	if c.chain == nil || c.pid() == 0 || c.waitingNetwork || !c.desired {
+		return errors.New("Start a chain containing this profile to check it")
+	}
+	i := slices.Index(c.chain.names, req.Name)
+	if i < 0 {
+		return errors.New("Profile is outside the running chain")
+	}
+	c.startAux(i, true)
 	return nil
 }

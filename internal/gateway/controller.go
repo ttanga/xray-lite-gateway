@@ -23,46 +23,50 @@ var errReservedPort = errors.New("listener port is reserved for the local API")
 var regexpVersion = regexp.MustCompile(`^[0-9]+(\.[0-9]+){1,3}([-+][A-Za-z0-9.-]+)?$`)
 
 type status struct {
-	Desired          bool                `json:"desired_running"`
-	Recovering       bool                `json:"recovering"`
-	WaitingNetwork   bool                `json:"waiting_network"`
-	LastError        string              `json:"last_error,omitempty"`
-	LowLatencyErr    string              `json:"low_latency_error,omitempty"`
-	APIVersion       int                 `json:"api_version,omitempty"`
-	Controller       string              `json:"controller,omitempty"`
-	APIListening     bool                `json:"api_listening"`
-	Schema           int                 `json:"schema"`
-	OK               bool                `json:"ok"`
-	State            string              `json:"state"`
-	GatewayVersion   string              `json:"gateway_version"`
-	XrayVersion      string              `json:"xray_version"`
-	ActiveProfile    string              `json:"active_profile"`
-	RunningProfile   string              `json:"running_profile"`
-	ProfileHealth map[string]string `json:"profile_health"`
-	ProfileServers map[string]string `json:"profile_servers"`
-	EditLink string `json:"edit_link,omitempty"`
-	ProfileChecked map[string]time.Time `json:"profile_checked"`
-	ProfileLatencyMS map[string]int64 `json:"profile_latency_ms"`
-	Traffic map[string]trafficSample `json:"traffic"`
-	UptimeSeconds int64 `json:"uptime_seconds"`
-	Checks map[string]checkStats `json:"checks"`
-	Profiles         []string            `json:"profiles"`
-	ActiveChain      string              `json:"active_chain"`
-	RunningChain     string              `json:"running_chain"`
-	Chains           map[string][]string `json:"chains"`
-	SelectionPending bool                `json:"selection_pending"`
-	FailoverEvents   []failoverEvent     `json:"failover_events"`
-	PID              int                 `json:"xray_pid"`
-	Settings         Settings            `json:"settings"`
-	LAN              *plan               `json:"lan,omitempty"`
-	GuardIPv4        bool                `json:"guard_ipv4"`
-	GuardIPv6        bool                `json:"guard_ipv6"`
-	ListenerGuard    bool                `json:"listener_guard"`
-	Capture          bool                `json:"capture"`
-	PolicyRouting    bool                `json:"policy_routing"`
-	Listeners        bool                `json:"listeners"`
-	LowLatency       string              `json:"low_latency"`
-	Message          string              `json:"message"`
+	Desired             bool                     `json:"desired_running"`
+	Recovering          bool                     `json:"recovering"`
+	WaitingNetwork      bool                     `json:"waiting_network"`
+	LastError           string                   `json:"last_error,omitempty"`
+	LowLatencyErr       string                   `json:"low_latency_error,omitempty"`
+	APIVersion          int                      `json:"api_version,omitempty"`
+	Controller          string                   `json:"controller,omitempty"`
+	APIListening        bool                     `json:"api_listening"`
+	Schema              int                      `json:"schema"`
+	OK                  bool                     `json:"ok"`
+	State               string                   `json:"state"`
+	GatewayVersion      string                   `json:"gateway_version"`
+	XrayVersion         string                   `json:"xray_version"`
+	ActiveProfile       string                   `json:"active_profile"`
+	RunningProfile      string                   `json:"running_profile"`
+	ProfileHealth       map[string]string        `json:"profile_health"`
+	ProfileServers      map[string]string        `json:"profile_servers"`
+	ProfileChecked      map[string]time.Time     `json:"profile_checked"`
+	ProfileProbeKinds   map[string]string        `json:"profile_probe_kinds,omitempty"`
+	ProfilePorts        map[string]int           `json:"profile_ports,omitempty"`
+	ActiveProbeFailures int                      `json:"active_probe_failures"`
+	HILProfileOps       bool                     `json:"hil_profile_ops"`
+	Profiles            []string                 `json:"profiles"`
+	ActiveChain         string                   `json:"active_chain"`
+	RunningChain        string                   `json:"running_chain"`
+	Chains              map[string][]string      `json:"chains"`
+	SelectionPending    bool                     `json:"selection_pending"`
+	FailoverEvents      []failoverEvent          `json:"failover_events"`
+	PID                 int                      `json:"xray_pid"`
+	Settings            Settings                 `json:"settings"`
+	LAN                 *plan                    `json:"lan,omitempty"`
+	GuardIPv4           bool                     `json:"guard_ipv4"`
+	GuardIPv6           bool                     `json:"guard_ipv6"`
+	ListenerGuard       bool                     `json:"listener_guard"`
+	Capture             bool                     `json:"capture"`
+	PolicyRouting       bool                     `json:"policy_routing"`
+	Listeners           bool                     `json:"listeners"`
+	LowLatency          string                   `json:"low_latency"`
+	Message             string                   `json:"message"`
+	EditLink            string                   `json:"edit_link,omitempty"`
+	ProfileLatencyMS    map[string]int64         `json:"profile_latency_ms"`
+	Traffic             map[string]trafficSample `json:"traffic"`
+	UptimeSeconds       int64                    `json:"uptime_seconds"`
+	Checks              map[string]checkStats    `json:"checks"`
 }
 
 func baseStatus(state string) status {
@@ -83,15 +87,17 @@ type controller struct {
 	guardPending            bool
 	suspended               bool
 	restartPending          bool
+	hilCleanupFailed        bool
 	retryAt, startedAt      time.Time
 	backoff                 time.Duration
 	lowLatencyError         string
 	chain                   *chainRun
 	health                  *healthCheck
-	auxHealth map[int]*healthCheck
-	stats trafficState
-	checks map[string]checkStats
-	failoverEvents          []failoverEvent
+	auxHealth               map[int]*healthCheck
+	stats                   trafficState
+	checks                  map[string]checkStats
+
+	failoverEvents []failoverEvent
 }
 
 type savedPlan struct {
@@ -464,6 +470,7 @@ func (c *controller) stop(clean bool) error {
 
 func (c *controller) report() status {
 	s := baseStatus("stopped")
+	s.HILProfileOps = true
 	s.APIVersion, s.Controller, s.APIListening = apiVersion, "running", c.apiListening
 	s.Desired, s.WaitingNetwork = c.desired, c.waitingNetwork
 	s.Recovering, s.LastError = !c.retryAt.IsZero(), c.failure
@@ -476,12 +483,29 @@ func (c *controller) report() status {
 		s.RunningChain = c.chain.name
 		s.ProfileHealth = make(map[string]string)
 		s.ProfileChecked = make(map[string]time.Time)
+		s.ProfileProbeKinds = make(map[string]string)
 		s.ProfileLatencyMS = make(map[string]int64)
+		s.ActiveProbeFailures = c.chain.failures
 		for i, name := range c.chain.names {
-			if i < len(c.chain.results) { s.ProfileHealth[name] = c.chain.results[i]; if !c.chain.checked[i].IsZero() { s.ProfileChecked[name] = c.chain.checked[i] } }
-			if i < len(c.chain.latencyMS) && c.chain.latencyMS[i] > 0 { s.ProfileLatencyMS[name] = c.chain.latencyMS[i] }
-			if c.auxHealth[i] != nil { s.ProfileHealth[name] = "checking" }
-			if c.health != nil && c.health.index == i { s.ProfileHealth[name] = "checking" }
+			if i < len(c.chain.results) {
+				s.ProfileHealth[name] = c.chain.results[i]
+				if !c.chain.checked[i].IsZero() {
+					s.ProfileChecked[name] = c.chain.checked[i]
+				}
+			}
+			if i < len(c.chain.latencyMS) && c.chain.latencyMS[i] > 0 {
+				s.ProfileLatencyMS[name] = c.chain.latencyMS[i]
+			}
+			if kind := c.chain.probeKinds[i]; kind != "" {
+				s.ProfileProbeKinds[name] = kind
+			}
+			if c.auxHealth[i] != nil {
+				s.ProfileHealth[name] = "checking"
+			}
+			if c.health != nil && c.health.index == i {
+				s.ProfileHealth[name] = "checking"
+			}
+
 		}
 	}
 	var err error
@@ -507,8 +531,10 @@ func (c *controller) report() status {
 			s.SelectionPending = s.ActiveChain != "" || c.runningProfile != s.ActiveProfile
 		}
 		s.ProfileServers = make(map[string]string)
+		s.ProfilePorts = make(map[string]int)
 		for name, profile := range profiles.Entries {
 			s.ProfileServers[name] = profile.Server
+			s.ProfilePorts[name] = profile.Port
 			s.Profiles = append(s.Profiles, name)
 		}
 		slices.Sort(s.Profiles)
@@ -520,10 +546,16 @@ func (c *controller) report() status {
 	}
 	s.XrayVersion = c.version
 	s.PID = c.pid()
-	if s.PID != 0 && !c.startedAt.IsZero() { s.UptimeSeconds = int64(time.Since(c.startedAt).Seconds()) }
-	if c.stats.child == c.child && s.PID != 0 { s.Traffic = c.stats.samples }
+	if s.PID != 0 && !c.startedAt.IsZero() {
+		s.UptimeSeconds = int64(time.Since(c.startedAt).Seconds())
+	}
+	if c.stats.child == c.child && s.PID != 0 {
+		s.Traffic = c.stats.samples
+	}
 	s.Checks = make(map[string]checkStats, len(c.checks))
-	for name, value := range c.checks { s.Checks[name] = value }
+	for name, value := range c.checks {
+		s.Checks[name] = value
+	}
 	if s.PID != 0 {
 		s.RunningProfile = c.runningProfile
 	}
@@ -634,11 +666,11 @@ func (c *controller) configure(data []byte) error {
 
 func (c *controller) updateProfiles(action string, data []byte) error {
 	var req struct {
-		Name  string `json:"name"`
-		Link  string `json:"link,omitempty"`
-		Chain bool   `json:"chain,omitempty"`
+		Name         string `json:"name"`
+		Link         string `json:"link,omitempty"`
+		Chain        bool   `json:"chain,omitempty"`
 		OriginalName string `json:"original_name,omitempty"`
-		Restart bool `json:"restart,omitempty"`
+		Restart      bool   `json:"restart,omitempty"`
 	}
 	if err := decode(data, &req); err != nil {
 		return err
@@ -651,43 +683,82 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 		return err
 	}
 	if action == "delete" {
-		if req.Chain || req.Link != "" { return errors.New("invalid delete request") }
-		if _, ok := profiles.Entries[req.Name]; !ok { return errors.New("VPN profile does not exist") }
-		for name, members := range profiles.Chains {
-			if slices.Contains(members, req.Name) { return fmt.Errorf("Profile is used by chain %s", name) }
+		if req.Chain || req.Link != "" {
+			return errors.New("invalid delete request")
 		}
-		if c.runningProfile == req.Name || (c.chain != nil && slices.Contains(c.chain.names, req.Name)) { return errors.New("Stop or restart Gateway before deleting this profile") }
+		if _, ok := profiles.Entries[req.Name]; !ok {
+			return errors.New("VPN profile does not exist")
+		}
+		for name, members := range profiles.Chains {
+			if slices.Contains(members, req.Name) {
+				return fmt.Errorf("Profile is used by chain %s", name)
+			}
+		}
+		if c.runningProfile == req.Name || (c.chain != nil && slices.Contains(c.chain.names, req.Name)) {
+			return errors.New("Stop or restart Gateway before deleting this profile")
+		}
 		delete(profiles.Entries, req.Name)
 		if profiles.Active == req.Name {
 			profiles.Active = ""
 			var names []string
-			for name := range profiles.Entries { names = append(names, name) }
+			for name := range profiles.Entries {
+				names = append(names, name)
+			}
 			slices.Sort(names)
-			if len(names) > 0 { profiles.Active = names[0] }
+			if len(names) > 0 {
+				profiles.Active = names[0]
+			}
 		}
 		return c.saveProfiles(profiles)
 	}
 	if action == "import" {
 		if req.OriginalName != "" {
 			old, exists := profiles.Entries[req.OriginalName]
-			if !exists || req.Chain { return errors.New("VPN profile does not exist") }
-			if req.Name != req.OriginalName { if _, exists := profiles.Entries[req.Name]; exists { return errors.New("profile name already exists") } }
+			if !exists || req.Chain {
+				return errors.New("VPN profile does not exist")
+			}
+			if req.Name != req.OriginalName {
+				if _, exists := profiles.Entries[req.Name]; exists {
+					return errors.New("profile name already exists")
+				}
+			}
 			loaded := c.desired && (c.runningProfile == req.OriginalName || (c.chain != nil && slices.Contains(c.chain.names, req.OriginalName)) || (profiles.ActiveChain == "" && profiles.Active == req.OriginalName) || slices.Contains(profiles.Chains[profiles.ActiveChain], req.OriginalName))
-			if loaded && !req.Restart { return errors.New("Gateway restart confirmation required") }
+			if loaded && !req.Restart {
+				return errors.New("Gateway restart confirmation required")
+			}
 			p := old
 			if req.Link != old.shareLink(req.OriginalName) {
 				p, err = importVLESS(req.Link)
-				if err != nil { return err }
-				if err := private(c.xray, 0700); err != nil { return errors.New("missing or unsafe ARM64 Xray executable") }
-				if err := testXray(c.xray, renderXray(p, defaults().LAN.Port)); err != nil { return err }
+				if err != nil {
+					return err
+				}
+				if err := private(c.xray, 0700); err != nil {
+					return errors.New("missing or unsafe ARM64 Xray executable")
+				}
+				if err := testXray(c.xray, renderXray(p, defaults().LAN.Port)); err != nil {
+					return err
+				}
 				p.OriginalLink = req.Link
 			}
 			delete(profiles.Entries, req.OriginalName)
 			profiles.Entries[req.Name] = p
-			if profiles.Active == req.OriginalName { profiles.Active = req.Name }
-			for _, members := range profiles.Chains { for i, name := range members { if name == req.OriginalName { members[i] = req.Name } } }
-			if err := c.saveProfiles(profiles); err != nil { return err }
-			if loaded { c.restartPending = true; return c.attemptStart(time.Now()) }
+			if profiles.Active == req.OriginalName {
+				profiles.Active = req.Name
+			}
+			for _, members := range profiles.Chains {
+				for i, name := range members {
+					if name == req.OriginalName {
+						members[i] = req.Name
+					}
+				}
+			}
+			if err := c.saveProfiles(profiles); err != nil {
+				return err
+			}
+			if loaded {
+				c.restartPending = true
+				return c.attemptStart(time.Now())
+			}
 			return nil
 		}
 		if req.Chain {
@@ -700,10 +771,7 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 		if err != nil {
 			return err
 		}
-		if err := private(c.xray, 0700); err != nil {
-			return errors.New("missing or unsafe ARM64 Xray executable")
-		}
-		if err := testXray(c.xray, renderXray(p, defaults().LAN.Port)); err != nil {
+		if err := c.checkProfile(p); err != nil {
 			return err
 		}
 		p.OriginalLink = req.Link
@@ -722,6 +790,13 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 		profiles.Active, profiles.ActiveChain = req.Name, ""
 	}
 	return c.saveProfiles(profiles)
+}
+
+func (c *controller) checkProfile(profile Profile) error {
+	if err := private(c.xray, 0700); err != nil {
+		return errors.New("missing or unsafe ARM64 Xray executable")
+	}
+	return testXray(c.xray, renderXray(profile, defaults().LAN.Port))
 }
 
 func (c *controller) saveProfiles(profiles Profiles) error {
