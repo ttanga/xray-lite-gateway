@@ -42,6 +42,7 @@ func (c *controller) setDesired(desired bool) error {
 	// Cancel retries on Stop even if persisting the change fails.
 	if !desired {
 		c.desired = false
+		c.restartPending = false
 		c.clearRetry()
 	}
 	if err := writePrivate(filepath.Join(c.home, "intent.json"), desired); err != nil {
@@ -143,7 +144,14 @@ func canMovePlan(old, next plan) error {
 }
 
 func (c *controller) attemptStart(now time.Time) error {
-	err := c.start()
+	var err error
+	if c.restartPending {
+		err = errors.Join(c.resetChain(), c.stop(false))
+		c.restartPending = err != nil
+	}
+	if err == nil {
+		err = c.start()
+	}
 	if err != nil {
 		c.scheduleRetry(now, err)
 	} else {
@@ -151,6 +159,10 @@ func (c *controller) attemptStart(now time.Time) error {
 		c.retryAt = time.Time{}
 		c.failure = ""
 		c.waitingNetwork = false
+		if chain := c.chain; chain != nil && chain.transition != "" {
+			c.recordFailover(now, chain.names[chain.active], chain.transition)
+			chain.transition = ""
+		}
 	}
 	return err
 }
@@ -182,8 +194,8 @@ func (c *controller) maintainStoppedGuards(previous status) bool {
 	return true
 }
 
-// maintain runs on the same OS thread as CLI and HTTP commands. It never uses
-// remote VPN availability as a signal to restart Xray.
+// maintain runs on the same OS thread as CLI and HTTP commands. Chain probes
+// run separately from LAN and process recovery.
 func (c *controller) maintain(now time.Time, sample bool, previous status) bool {
 	if c.suspended {
 		return false
@@ -209,6 +221,9 @@ func (c *controller) maintain(now time.Time, sample bool, previous status) bool 
 		return false
 	}
 	if c.pid() == 0 {
+		if c.chain != nil && c.chain.active < 0 && c.child == nil && !sample {
+			return false
+		}
 		if c.child != nil {
 			c.scheduleRetry(now, errors.New(c.child.exitMessage()))
 		} else {

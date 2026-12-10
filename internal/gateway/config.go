@@ -82,9 +82,11 @@ type Profile struct {
 }
 
 type Profiles struct {
-	Schema  int                `json:"schema"`
-	Active  string             `json:"active"`
-	Entries map[string]Profile `json:"profiles"`
+	Schema      int                 `json:"schema"`
+	Active      string              `json:"active"`
+	Entries     map[string]Profile  `json:"profiles"`
+	ActiveChain string              `json:"active_chain,omitempty"`
+	Chains      map[string][]string `json:"chains,omitempty"`
 }
 
 func (p Profile) validate() error {
@@ -195,6 +197,10 @@ func importVLESS(link string) (Profile, error) {
 }
 
 func renderXray(p Profile, port int) []byte {
+	return renderXrayWithProbe(p, port, "")
+}
+
+func renderXrayWithProbe(p Profile, port int, socket string) []byte {
 	type object = map[string]any
 	stream := object{"network": "tcp", "security": p.Security}
 	if p.Security == "reality" {
@@ -210,11 +216,19 @@ func renderXray(p Profile, port int) []byte {
 		}
 		stream["tlsSettings"] = tls
 	}
-	data, _ := json.Marshal(object{
-		"log": object{"access": "none", "error": "none", "loglevel": "none"},
-		"inbounds": []object{{"tag": "lan", "listen": "127.0.0.1", "port": port, "protocol": "dokodemo-door",
+	var inbounds []object
+	if port != 0 {
+		inbounds = append(inbounds, object{"tag": "lan", "listen": "127.0.0.1", "port": port, "protocol": "dokodemo-door",
 			"settings":       object{"network": "tcp,udp", "followRedirect": true},
-			"streamSettings": object{"sockopt": object{"tproxy": "tproxy"}}}},
+			"streamSettings": object{"sockopt": object{"tproxy": "tproxy"}}})
+	}
+	if socket != "" {
+		inbounds = append(inbounds, object{"tag": "health", "listen": socket + ",0600",
+			"protocol": "http", "settings": object{}})
+	}
+	data, _ := json.Marshal(object{
+		"log":      object{"access": "none", "error": "none", "loglevel": "none"},
+		"inbounds": inbounds,
 		"outbounds": []object{{"tag": "vpn", "protocol": "vless", "streamSettings": stream,
 			"settings": object{"vnext": []object{{"address": p.Server, "port": p.Port,
 				"users": []object{{"id": p.ID, "encryption": "none", "flow": p.Flow}}}}}}},
