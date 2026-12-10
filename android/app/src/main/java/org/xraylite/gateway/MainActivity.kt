@@ -108,6 +108,15 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
     val scope = rememberCoroutineScope()
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val requests = remember { Mutex() }
+    val updateContext = LocalContext.current.applicationContext
+    val releaseMonitor = remember(updateContext) { ReleaseMonitor(updateContext) }
+    LaunchedEffect(lifecycle) {
+        if (!lifecycle.isAtLeast(Lifecycle.State.STARTED)) return@LaunchedEffect
+        while (true) {
+            releaseMonitor.check()
+            delay(30 * 60 * 1000L)
+        }
+    }
 
     fun run(action: Action, data: JSONObject? = null, done: (ScreenState) -> Unit = {}) {
         if (busy) return
@@ -146,6 +155,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
     val status = screen.status
     val installed = status != null
     val updatesAvailable = root.updateAvailable(status)
+    val anyUpdatesAvailable = updatesAvailable || releaseMonitor.available
     val running = screen.state == "running"
     val desired = status?.optBoolean("desired_running") == true
     val active = status?.optString("active_profile").orEmpty()
@@ -187,7 +197,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
         ModalDrawerSheet(modifier = Modifier.width((androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp * 0.55f).dp)) {
             Spacer(Modifier.height(24.dp))
             for (item in listOf("Diagnostics", "Statistics", "Updates", "About")) {
-                NavigationDrawerItem(label = { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { Text(item); if (item == "Updates" && updatesAvailable) UpdateDot() } }, selected = page == item, onClick = { page = item; scope.launch { drawer.close() } })
+                NavigationDrawerItem(label = { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { Text(item); if (item == "Updates" && anyUpdatesAvailable) UpdateDot() } }, selected = page == item, onClick = { page = item; scope.launch { drawer.close() } })
             }
         }
     }) {
@@ -198,7 +208,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                     IconButton(onClick = { scope.launch { drawer.open() } }) {
                         Box {
                             Text("☰", style = MaterialTheme.typography.headlineSmall)
-                            if (updatesAvailable) Box(Modifier.align(Alignment.TopEnd).offset(x = 5.dp, y = (-2).dp)) { UpdateDot() }
+                            if (anyUpdatesAvailable) Box(Modifier.align(Alignment.TopEnd).offset(x = 5.dp, y = (-2).dp)) { UpdateDot() }
                         }
                     }
 
@@ -401,7 +411,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
 
                 }
                 "Updates" -> {
-                    ReleaseUpdates()
+                    ReleaseUpdates(releaseMonitor)
                     HorizontalDivider()
                     Text("Component updates", style = MaterialTheme.typography.titleLarge)
                     if (updatesAvailable) {

@@ -21,7 +21,7 @@ import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 import java.security.MessageDigest
 
-private data class Release(val version: String, val code: Long, val apk: String, val checksum: String)
+internal data class Release(val version: String, val code: Long, val apk: String, val checksum: String)
 private const val base = "https://github.com/ttanga/xray-lite-gateway/releases/download/"
 private fun connection(url: String): HttpsURLConnection {
     require(url.startsWith("https://"))
@@ -90,32 +90,51 @@ private fun download(context: Context, release: Release): File {
         return file
     } finally { c.disconnect(); temp.delete() }
 }
+internal class ReleaseMonitor(context: Context) {
+    val installed = context.packageManager.getPackageInfo(context.packageName, 0)
+    var release by mutableStateOf<Release?>(null)
+        private set
+    var checking by mutableStateOf(false)
+        private set
+    var message by mutableStateOf("")
+        private set
+    private var lastAttempt = -1L
+    val available: Boolean get() = (release?.code ?: 0) > installed.longVersionCode
+
+    suspend fun check(force: Boolean = false) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (checking || (!force && lastAttempt >= 0 && now - lastAttempt < 30 * 60 * 1000L)) return
+        checking = true
+        lastAttempt = now
+        try {
+            release = withContext(Dispatchers.IO) { latest() }
+            message = if (available) "Update available" else "Application is up to date"
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            lastAttempt = -1L
+            throw e
+        } catch (e: Exception) {
+            message = e.message ?: "Update check failed"
+        } finally { checking = false }
+    }
+}
+
 @Composable
-internal fun ReleaseUpdates() {
+internal fun ReleaseUpdates(monitor: ReleaseMonitor) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val installed = remember { context.packageManager.getPackageInfo(context.packageName, 0) }
-    var release by remember { mutableStateOf<Release?>(null) }
-    var busy by remember { mutableStateOf(false) }
+    val installed = monitor.installed
+    val release = monitor.release
+    var downloading by remember { mutableStateOf(false) }
+    val busy = downloading || monitor.checking
     var confirm by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
-    fun check() {
-        busy = true
-        scope.launch {
-            try {
-                release = withContext(Dispatchers.IO) { latest() }
-                message = if ((release?.code ?: 0) > installed.longVersionCode) "Update available" else "Application is up to date"
-            } catch (e: Exception) { message = e.message ?: "Update check failed" }
-            finally { busy = false }
-        }
-    }
-    LaunchedEffect(Unit) { check() }
     Text("Application updates", style = MaterialTheme.typography.titleLarge)
     Text("Installed: ${installed.versionName}")
     Text("Latest: ${release?.version ?: "Unknown"}")
+    if (monitor.message.isNotBlank()) Text(monitor.message)
     if (message.isNotBlank()) Text(message)
     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-    OutlinedButton(onClick = { check() }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Check for updates") }
+    OutlinedButton(onClick = { scope.launch { monitor.check(force = true) } }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Check for updates") }
     val next = release
     if (next != null && next.code > installed.longVersionCode) {
         Button(onClick = { confirm = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Install ${next.version}") }
@@ -128,7 +147,7 @@ internal fun ReleaseUpdates() {
                     message = "Allow installs from this app, then tap Install again."
                     context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
                 } else {
-                    busy = true
+                    downloading = true
                     scope.launch {
                         try {
                             message = "Downloading ${next.version}…"
@@ -137,7 +156,7 @@ internal fun ReleaseUpdates() {
                             context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
                             message = "Confirm installation in Android."
                         } catch (e: Exception) { message = e.message ?: "Update failed" }
-                        finally { busy = false }
+                        finally { downloading = false }
                     }
                 }
             }) { Text("Download & install") } })
