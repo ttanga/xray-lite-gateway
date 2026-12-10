@@ -465,7 +465,7 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                     val clip = clipboard.primaryClip
                     save(if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(context).toString() else "")
                 })
-                DropdownMenuItem(text = { Text("Enter manually") }, onClick = {
+                DropdownMenuItem(text = { Text("Enter VLESS link") }, onClick = {
                     addMenu = false; link = ""; error = ""; editing = true
                 })
             }
