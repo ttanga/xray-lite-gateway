@@ -1,0 +1,566 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+var Version = "0.2.0-dev"
+
+const Home = "/data/adb/xray-lite/product"
+
+var regexpVersion = regexp.MustCompile(`^[0-9]+(\.[0-9]+){1,3}([-+][A-Za-z0-9.-]+)?$`)
+
+type status struct {
+	Schema         int      `json:"schema"`
+	OK             bool     `json:"ok"`
+	State          string   `json:"state"`
+	GatewayVersion string   `json:"gateway_version"`
+	XrayVersion    string   `json:"xray_version"`
+	ActiveProfile  string   `json:"active_profile"`
+	RunningProfile string   `json:"running_profile"`
+	Profiles       []string `json:"profiles"`
+	PID            int      `json:"xray_pid"`
+	Settings       Settings `json:"settings"`
+	LAN            *plan    `json:"lan,omitempty"`
+	GuardIPv4      bool     `json:"guard_ipv4"`
+	GuardIPv6      bool     `json:"guard_ipv6"`
+	ListenerGuard  bool     `json:"listener_guard"`
+	Capture        bool     `json:"capture"`
+	PolicyRouting  bool     `json:"policy_routing"`
+	Listeners      bool     `json:"listeners"`
+	LowLatency     string   `json:"low_latency"`
+	Message        string   `json:"message"`
+}
+
+func baseStatus(state string) status {
+	return status{Schema: schema, OK: true, State: state, GatewayVersion: Version, Profiles: []string{},
+		Settings: defaults(), LowLatency: "not_requested"}
+}
+
+type controller struct {
+	home, run, xray, boot   string
+	child                   *child
+	runningProfile, version string
+	failure                 string
+	llOwned, llUncertain    bool
+}
+
+type savedPlan struct {
+	Schema int    `json:"schema"`
+	Boot   string `json:"boot"`
+	Plan   plan   `json:"plan"`
+}
+
+func (c *controller) settings() (Settings, error) {
+	var s Settings
+	if err := readPrivate(filepath.Join(c.home, "settings.json"), &s); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return defaults(), nil
+		}
+		return defaults(), errors.New("cannot read private settings.json")
+	}
+	if err := s.validate(); err != nil {
+		return defaults(), err
+	}
+	return s, nil
+}
+
+func (c *controller) profiles() (Profiles, error) {
+	var p Profiles
+	if err := readPrivate(filepath.Join(c.home, "profiles.json"), &p); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return Profiles{Schema: schema, Entries: make(map[string]Profile)}, nil
+		}
+		return p, errors.New("cannot read private profiles.json")
+	}
+	if p.Schema != schema || p.Entries == nil || len(p.Entries) > 32 ||
+		(len(p.Entries) > 0 && !namePattern.MatchString(p.Active)) {
+		return p, errors.New("invalid VPN profile store or schema")
+	}
+	for name, value := range p.Entries {
+		if !namePattern.MatchString(name) || value.validate() != nil {
+			return p, errors.New("invalid value in VPN profile store")
+		}
+	}
+	if p.Active != "" {
+		if _, ok := p.Entries[p.Active]; !ok {
+			return p, errors.New("active VPN profile is missing")
+		}
+	}
+	return p, nil
+}
+
+func (c *controller) network() (*plan, error) {
+	var saved savedPlan
+	err := readPrivate(filepath.Join(c.run, "lan.json"), &saved)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil || saved.Schema != schema || saved.Boot == "" {
+		return nil, errors.New("cannot verify LAN ownership in run/lan.json")
+	}
+	if saved.Boot != c.boot {
+		return nil, nil
+	}
+	p := saved.Plan
+	s := Settings{Schema: schema, LAN: p.LAN}
+	if s.validate() != nil || p.Interface == "" || p.Source == "" || !p.Address.Is4() ||
+		!p.Subnet.Contains(p.Address) || p.Subnet != p.Subnet.Masked() || !p.Upstream.Is4() ||
+		!p.Subnet.Contains(p.Upstream) || len(p.Local) == 0 {
+		return nil, errors.New("invalid LAN ownership record")
+	}
+	for _, address := range p.Local {
+		if !address.Is4() {
+			return nil, errors.New("invalid local address in LAN ownership record")
+		}
+	}
+	return &p, nil
+}
+
+func (c *controller) config(port int) (string, []byte, error) {
+	profiles, err := c.profiles()
+	if err != nil {
+		return "", nil, err
+	}
+	if profiles.Active == "" {
+		return "", nil, errors.New("import and select a VPN profile")
+	}
+	if err := private(c.xray, 0700); err != nil {
+		return "", nil, errors.New("missing or unsafe ARM64 Xray executable")
+	}
+	cfg := renderXray(profiles.Entries[profiles.Active], port)
+	if err := testXray(c.xray, cfg); err != nil {
+		return "", nil, err
+	}
+	return profiles.Active, cfg, nil
+}
+
+func (c *controller) prepare(s Settings, saved *plan, ownedPID int) (plan, error) {
+	p, err := observe(s.LAN)
+	if err != nil {
+		return p, err
+	}
+	if saved != nil && !reflect.DeepEqual(p, *saved) {
+		return p, errors.New("LAN parameters changed; remove the client route and use cleanup before starting")
+	}
+	if err := checkConflicts(ownedPID); err != nil {
+		return p, err
+	}
+	if _, _, err := p.routes(saved != nil); err != nil {
+		return p, err
+	}
+	for _, f := range p.firewall() {
+		if _, err := f.inspect(saved != nil, false); err != nil {
+			return p, err
+		}
+	}
+	return p, nil
+}
+
+func (c *controller) preflight() error {
+	s, err := c.settings()
+	if err != nil {
+		return err
+	}
+	saved, err := c.network()
+	if err != nil {
+		return err
+	}
+	p, err := c.prepare(s, saved, c.pid())
+	if err != nil {
+		return err
+	}
+	for _, f := range p.firewall() {
+		if err := f.apply(false, true); err != nil {
+			return err
+		}
+	}
+	occupied, _, err := listenerState(p.Port)
+	if err != nil {
+		return err
+	}
+	if occupied && c.pid() == 0 {
+		return errors.New("transparent listener port is in use")
+	}
+	if _, _, err = c.config(p.Port); err != nil {
+		return err
+	}
+	if s.LowLatency {
+		_, err = lowLatencyMode()
+	}
+	return err
+}
+
+func guards(p plan) error {
+	f := p.firewall()
+	// Attempt both families even if one command fails.
+	return errors.Join(f[0].apply(false, false), f[1].apply(false, false))
+}
+
+func (c *controller) start() error {
+	saved, err := c.network()
+	if err != nil {
+		return err
+	}
+	if saved != nil {
+		if err := guards(*saved); err != nil {
+			return err
+		}
+	}
+	s, err := c.settings()
+	if err != nil {
+		return err
+	}
+	p, err := c.prepare(s, saved, c.pid())
+	if err != nil {
+		return err
+	}
+	if saved == nil {
+		if err := writePrivate(filepath.Join(c.run, "lan.json"), savedPlan{schema, c.boot, p}); err != nil {
+			return errors.New("cannot save LAN ownership")
+		}
+		if err := guards(p); err != nil {
+			return err
+		}
+	}
+	var cfg []byte
+	var profile string
+	if c.pid() == 0 {
+		occupied, _, err := listenerState(p.Port)
+		if err != nil {
+			return err
+		}
+		if occupied {
+			return errors.New("transparent listener port is in use")
+		}
+		profile, cfg, err = c.config(p.Port)
+		if err != nil {
+			return err
+		}
+	}
+	f := p.firewall()
+	if err := f[2].apply(false, false); err != nil {
+		return err
+	}
+	if err := p.setRoutes(true); err != nil {
+		return err
+	}
+	if err := p.verifyRoute(); err != nil {
+		return err
+	}
+	if c.pid() == 0 {
+		c.child, err = startChild(xrayCommand(context.Background(), c.xray, cfg, "run", "-config", "stdin:"))
+		if err != nil {
+			return errors.New("cannot start Xray")
+		}
+		c.runningProfile = profile
+		c.version = xrayVersion(c.xray)
+	}
+	if err := c.waitListeners(p.Port); err != nil {
+		return errors.Join(err, c.stop(false))
+	}
+	if err := f[3].apply(false, false); err != nil {
+		return errors.Join(err, c.stop(false))
+	}
+	c.failure = ""
+	if s.LowLatency {
+		return c.enableLowLatency()
+	}
+	return nil
+}
+
+func (c *controller) waitListeners(port int) error {
+	until := time.Now().Add(5 * time.Second)
+	for c.child.running() && time.Now().Before(until) {
+		_, ready, err := listenerState(port)
+		if err != nil {
+			return err
+		}
+		if ready && c.child.running() {
+			return nil
+		}
+		select {
+		case <-c.child.done:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return errors.New("Xray exited or did not open both loopback listeners")
+}
+
+func (c *controller) pid() int {
+	if c.child.running() {
+		return c.child.process.Pid
+	}
+	return 0
+}
+
+// crashXray is an explicit HIL operation against the owned child only.
+func (c *controller) crashXray() error {
+	if c.report().State != "running" || !c.child.running() {
+		return errors.New("Xray and LAN protection must be ready for a HIL crash")
+	}
+	if err := c.child.process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return errors.New("could not kill the owned Xray process")
+	}
+	select {
+	case <-c.child.done:
+		return nil
+	case <-time.After(2 * time.Second):
+		return errors.New("owned Xray process did not exit")
+	}
+}
+
+func (c *controller) stop(clean bool) error {
+	p, err := c.network()
+	if err != nil {
+		return errors.Join(err, c.child.stop(3*time.Second))
+	}
+	if p != nil {
+		err = guards(*p)
+	}
+	if err := errors.Join(err, c.child.stop(3*time.Second)); err != nil {
+		return err
+	}
+	c.child, c.runningProfile, c.failure = nil, "", ""
+	if p == nil {
+		return c.disableLowLatency()
+	}
+	f := p.firewall()
+	if err := f[3].apply(true, false); err != nil {
+		return err
+	}
+	if err := p.setRoutes(false); err != nil {
+		return err
+	}
+	if err := f[2].apply(true, false); err != nil {
+		return err
+	}
+	powerErr := c.disableLowLatency()
+	if clean {
+		if err := f[1].apply(true, false); err != nil {
+			return errors.Join(err, powerErr)
+		}
+		if err := f[0].apply(true, false); err != nil {
+			return errors.Join(err, powerErr)
+		}
+		return errors.Join(os.Remove(filepath.Join(c.run, "lan.json")), powerErr)
+	}
+	return powerErr
+}
+
+func (c *controller) report() status {
+	s := baseStatus("stopped")
+	var err error
+	s.Settings, err = c.settings()
+	if err != nil {
+		s.State, s.Message = "error", err.Error()
+	}
+	if profiles, err := c.profiles(); err == nil {
+		s.ActiveProfile = profiles.Active
+		for name := range profiles.Entries {
+			s.Profiles = append(s.Profiles, name)
+		}
+		slices.Sort(s.Profiles)
+	} else {
+		s.State, s.Message = "error", err.Error()
+	}
+	if c.version == "" && private(c.xray, 0700) == nil {
+		c.version = xrayVersion(c.xray)
+	}
+	s.XrayVersion = c.version
+	s.PID = c.pid()
+	if s.PID != 0 {
+		s.RunningProfile = c.runningProfile
+	}
+	p, err := c.network()
+	if err != nil {
+		s.State, s.Message = "error", err.Error()
+		return s
+	}
+	s.LAN = p
+	if c.child != nil && s.PID == 0 {
+		s.State, s.Message = "error", c.child.exitMessage()
+	}
+	if p != nil {
+		f := p.firewall()
+		flags := []*bool{&s.GuardIPv4, &s.GuardIPv6, &s.ListenerGuard, &s.Capture}
+		for i, firewall := range f {
+			edits, err := firewall.inspect(true, false)
+			*flags[i] = err == nil && len(edits) == 0
+		}
+		rule, route, err := p.routes(true)
+		s.PolicyRouting = err == nil && rule && route
+		if s.PID != 0 {
+			_, s.Listeners, _ = listenerState(p.Port)
+		}
+	}
+	switch {
+	case s.PID != 0 && s.GuardIPv4 && s.GuardIPv6 && s.ListenerGuard && s.Capture && s.PolicyRouting && s.Listeners:
+		if s.State == "stopped" {
+			s.State = "running"
+		}
+	case s.PID != 0 || s.Capture || s.ListenerGuard || s.PolicyRouting || (p != nil && (!s.GuardIPv4 || !s.GuardIPv6)):
+		if s.Message == "" {
+			s.State, s.Message = "error", "local Xray or LAN protection is incomplete; read check output"
+		}
+	}
+	if c.failure != "" {
+		s.State, s.Message = "error", c.failure
+	}
+	if s.PID != 0 && !c.child.running() {
+		s.State, s.Message, s.PID, s.RunningProfile, s.Listeners = "error", c.child.exitMessage(), 0, "", false
+	}
+	if s.Settings.LowLatency || c.llOwned || c.llUncertain {
+		if mode, err := wifiMode(); err != nil {
+			s.LowLatency = "unknown"
+		} else if mode == "4" {
+			s.LowLatency = "verified"
+		} else {
+			s.LowLatency = "inactive"
+		}
+	}
+	return s
+}
+
+func (c *controller) configure(data []byte) error {
+	s := defaults()
+	s.Schema = 0
+	if err := decode(data, &s); err != nil {
+		return err
+	}
+	if err := s.validate(); err != nil {
+		return err
+	}
+	p, err := c.network()
+	if err != nil {
+		return err
+	}
+	old, err := c.settings()
+	if err == nil && p != nil && old.LAN != s.LAN {
+		return errors.New("remove the client route and use cleanup before changing LAN settings")
+	}
+	if err := writePrivate(filepath.Join(c.home, "settings.json"), s); err != nil {
+		return errors.New("cannot save private settings")
+	}
+	if !s.LowLatency {
+		return c.disableLowLatency()
+	}
+	if c.pid() != 0 {
+		return c.enableLowLatency()
+	}
+	return nil
+}
+
+func (c *controller) updateProfiles(action string, data []byte) error {
+	var req struct {
+		Name string `json:"name"`
+		Link string `json:"link,omitempty"`
+	}
+	if err := decode(data, &req); err != nil {
+		return err
+	}
+	if !namePattern.MatchString(req.Name) {
+		return errors.New("profile name must contain 1..64 ASCII letters, digits, dashes or underscores")
+	}
+	profiles, err := c.profiles()
+	if err != nil {
+		return err
+	}
+	if action == "import" {
+		if _, ok := profiles.Entries[req.Name]; !ok && len(profiles.Entries) >= 32 {
+			return errors.New("profile store is full")
+		}
+		p, err := importVLESS(req.Link)
+		if err != nil {
+			return err
+		}
+		if err := private(c.xray, 0700); err != nil {
+			return errors.New("missing or unsafe ARM64 Xray executable")
+		}
+		if err := testXray(c.xray, renderXray(p, defaults().LAN.Port)); err != nil {
+			return err
+		}
+		profiles.Entries[req.Name] = p
+	} else if _, ok := profiles.Entries[req.Name]; !ok {
+		return errors.New("VPN profile does not exist")
+	}
+	profiles.Active = req.Name
+	if err := writePrivate(filepath.Join(c.home, "profiles.json"), profiles); err != nil {
+		return errors.New("cannot save private profiles")
+	}
+	return nil
+}
+
+var modeLine = regexp.MustCompile(`(?mi)^\s*Current operation mode:\s*([0-9]+)[ \t]*\r?$`)
+
+func wifiMode() (string, error) {
+	out, err := system("", "dumpsys", "wifi")
+	match := modeLine.FindAllStringSubmatch(out, -1)
+	if err != nil || len(match) != 1 {
+		return "", errors.New("cannot verify Wi-Fi Low Latency mode in dumpsys")
+	}
+	return match[0][1], nil
+}
+
+func lowLatencyMode() (string, error) {
+	help, err := system("", "cmd", "wifi", "help")
+	if err != nil || !strings.Contains(help, "force-low-latency-mode") {
+		return "", errors.New("Wi-Fi Low Latency command is unavailable")
+	}
+	return wifiMode()
+}
+
+func (c *controller) enableLowLatency() error {
+	mode, err := lowLatencyMode()
+	if err != nil || mode == "4" {
+		return err
+	}
+	if mode != "0" {
+		return errors.New("Wi-Fi mode is already managed by another setting")
+	}
+	c.llOwned = false
+	c.llUncertain = true
+	if _, err := system("", "cmd", "wifi", "force-low-latency-mode", "enabled"); err != nil {
+		return errors.New("could not enable Wi-Fi Low Latency")
+	}
+	mode, err = wifiMode()
+	if err != nil || mode != "4" {
+		return errors.New("Android did not confirm Wi-Fi Low Latency mode 4")
+	}
+	c.llOwned, c.llUncertain = true, false
+	return nil
+}
+
+func (c *controller) disableLowLatency() error {
+	if !c.llOwned {
+		if c.llUncertain {
+			return errors.New("Wi-Fi Low Latency ownership is uncertain; inspect Android Wi-Fi mode")
+		}
+		return nil
+	}
+	mode, err := wifiMode()
+	if err != nil {
+		return err
+	}
+	if mode == "4" {
+		if _, err := system("", "cmd", "wifi", "force-low-latency-mode", "disabled"); err != nil {
+			return err
+		}
+		mode, err = wifiMode()
+		if err != nil || mode == "4" {
+			return fmt.Errorf("Android did not confirm that Wi-Fi Low Latency was released")
+		}
+	}
+	c.llOwned = false
+	return nil
+}

@@ -4,7 +4,7 @@
 
 ## Подготовка
 
-На Mac из корня репозитория подготовьте Android ARM64-бинарник Xray. Для совместимой с офлайн-проверкой версии возьмите `Xray-android-arm64-v8a.zip` версии `v26.11.9`, сверьте SHA-256 архива с опубликованным и извлеките `xray`. Укажите путь в `XRAY_ARM64`. [Официальный релиз Xray Core](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)
+На Mac из каталога `prototype/` подготовьте Android ARM64-бинарник Xray. Для совместимой с офлайн-проверкой версии возьмите `Xray-android-arm64-v8a.zip` версии `v26.11.9`, сверьте SHA-256 архива с опубликованным и извлеките `xray`. Укажите путь в `XRAY_ARM64`. [Официальный релиз Xray Core](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9)
 
 ```sh
 PIXEL=27081JEGR16707

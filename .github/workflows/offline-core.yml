@@ -1,0 +1,19 @@
+name: Go offline checks
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: scripts/test-core.sh
+      - run: scripts/build-core.sh
+      - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s prototype/tests -v

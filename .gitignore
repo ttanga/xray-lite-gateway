@@ -31,6 +31,7 @@ go.work.sum
 
 # Local gateway profiles and runtime files
 /config/private/
+/prototype/config/private/
 /profiles/
 /run/
 
@@ -41,6 +42,8 @@ go.work.sum
 # Private VPN credentials
 *.vless
 *.secret
+profiles.json
+*.log
 /secrets/
 /.local/
 
@@ -49,5 +52,6 @@ go.work.sum
 /build/
 /android/.gradle/
 /android/.kotlin/
+/android/build/
 /android/app/build/
 /android/local.properties

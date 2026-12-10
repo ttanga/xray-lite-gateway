@@ -1,0 +1,41 @@
+plugins {
+    id 'com.android.application' version '9.1.1'
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.2.10'
+}
+
+android {
+    namespace 'org.xraylite.gateway'
+    compileSdk 36
+    buildToolsVersion '36.0.0'
+
+    defaultConfig {
+        applicationId 'org.xraylite.gateway'
+        minSdk 28
+        targetSdk 36
+        versionCode 2
+        versionName '0.2.0-dev'
+    }
+
+    buildFeatures {
+        compose true
+    }
+
+    sourceSets {
+        main.assets.srcDir rootProject.file('../build/apk-assets')
+    }
+}
+
+def components = rootProject.file('../build/apk-assets/components.tar')
+def installer = rootProject.file('../build/apk-assets/install.sh')
+tasks.named('preBuild').configure {
+    doFirst {
+        if (!components.isFile() || !installer.isFile()) {
+            throw new GradleException('Prepare APK assets with scripts/build-apk.sh.')
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.activity:activity-compose:1.11.0'
+    implementation 'androidx.compose.material3:material3:1.4.0'
+}
