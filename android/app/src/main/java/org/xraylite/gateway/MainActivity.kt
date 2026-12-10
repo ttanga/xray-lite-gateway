@@ -60,13 +60,24 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val root = RootClient.forApp(applicationContext)
-        setContent { MaterialTheme { GatewayScreen(root) } }
+        val preferences = getSharedPreferences("appearance", MODE_PRIVATE)
+        setContent {
+            var dark by remember { mutableStateOf(preferences.getBoolean("dark_theme", true)) }
+            MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+                Surface(Modifier.fillMaxSize()) {
+                    GatewayScreen(root, dark) {
+                        dark = it
+                        preferences.edit().putBoolean("dark_theme", it).apply()
+                    }
+                }
+            }
+        }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun GatewayScreen(root: RootClient) {
+private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boolean) -> Unit) {
     var screen by remember { mutableStateOf(ScreenState()) }
     var busy by remember { mutableStateOf(false) }
     var initialized by remember { mutableStateOf(false) }
@@ -220,7 +231,16 @@ private fun GatewayScreen(root: RootClient) {
                     OutlinedButton(onClick = { run(Action.STATUS) }, enabled = !busy && root.hasToken(), modifier = Modifier.fillMaxWidth()) { Text("Refresh") }
                 }
                 "Profiles" -> if (status != null) Profiles(status, !busy, ::run) else Text("Connect to the local controller to continue.")
-                "Settings" -> if (status != null) NetworkSettings(status, !busy) { run(Action.CONFIGURE, it) } else Text("Connect to the local controller to continue.")
+                "Settings" -> {
+                    Text("Appearance", style = MaterialTheme.typography.titleLarge)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Dark theme", modifier = Modifier.weight(1f))
+                        Switch(checked = dark, onCheckedChange = onThemeChange)
+                    }
+                    HorizontalDivider()
+                    if (status != null) NetworkSettings(status, !busy) { run(Action.CONFIGURE, it) }
+                    else Text("Connect to the local controller to continue.")
+                }
                 "Diagnostics" -> {
                     Text(state, style = MaterialTheme.typography.titleLarge)
                     status?.let {
