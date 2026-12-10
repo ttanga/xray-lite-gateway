@@ -8,6 +8,8 @@ profile_setting() {
         FLOW) flow=$2 ;;
         REALITY_PASSWORD) reality_password=$2 ;;
         SHORT_ID) short_id=$2 ;;
+        ALPN) alpn=$2 ;;
+        FINGERPRINT) fingerprint=$2 ;;
         *) die 'Unknown VPN profile setting' ;;
     esac
 }
@@ -23,12 +25,22 @@ load_profile() {
     [ "${#profile}" -le 64 ] || die 'VPN profile name is too long'
     profile_file=$DATA/profiles/$profile.conf
     require_private "$profile_file" '600:0|400:0'
-    server= server_port=443 server_name= uuid= security= flow= reality_password= short_id=
+    server= server_port=443 server_name= uuid= security= flow= reality_password= short_id= alpn= fingerprint=
     read_settings "$profile_file" profile_setting
     valid_host "$server" && valid_host "$server_name" || die "Invalid server or TLS name in profile $profile"
     valid_port "$server_port" || die "Invalid server port in profile $profile"
     printf '%s\n' "$uuid" | grep -Eq '^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$' || die "Invalid UUID in profile $profile"
     case "$flow" in ''|xtls-rprx-vision) ;; *) die "Unsupported VLESS flow in profile $profile" ;; esac
+    case "$fingerprint" in
+        ''|chrome) ;;
+        *) die 'Unsupported fingerprint' ;;
+    esac
+    case "$alpn" in
+        ''|h2|http/1.1|h2,http/1.1|http/1.1,h2) ;;
+        *) die 'Unsupported ALPN' ;;
+    esac
+    [ "$security" = tls ] || [ -z "$alpn" ] ||
+        die 'ALPN is supported only for TLS profiles'
     case "$security" in
         tls)
             [ -z "$reality_password$short_id" ] || die "Unexpected REALITY settings in TLS profile $profile"
@@ -45,7 +57,17 @@ load_profile() {
 
 render_xray() {
     case "$security" in
-        tls) stream="\"tlsSettings\": {\"serverName\": \"$server_name\"}" ;;
+        tls)
+            stream="\"tlsSettings\": {\"serverName\": \"$server_name\""
+            if [ -n "$fingerprint" ]; then
+                stream="$stream, \"fingerprint\": \"$fingerprint\""
+            fi
+            if [ -n "$alpn" ]; then
+                alpn_json=$(printf '%s' "$alpn" | sed 's/,/","/g')
+                stream="$stream, \"alpn\": [\"$alpn_json\"]"
+            fi
+            stream="$stream}"
+            ;;
         reality) stream="\"realitySettings\": {\"serverName\": \"$server_name\", \"fingerprint\": \"chrome\", \"password\": \"$reality_password\", \"shortId\": \"$short_id\"}" ;;
     esac
     cat <<EOF

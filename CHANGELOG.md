@@ -1,5 +1,10 @@
 # Changelog
 
+## В разработке
+
+- Зафиксирован переход к Go Controller, Kotlin/Compose и отдельному Xray Core в Android APK.
+- Shell PoC сохранён в prototype вместе с импортом VLESS, ALPN, fingerprint, исправлением разбора таблицы и историей испытаний.
+
 ## P0.1 — Manual LAN Gateway PoC
 
 - Добавлены Android shell CLI, LAN ingress для одного IPv4-источника, TCP/UDP TPROXY и отдельный запрет IPv4/IPv6-транзита с выбранного интерфейса.

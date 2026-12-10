@@ -37,3 +37,17 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Private VPN credentials
+*.vless
+*.secret
+/secrets/
+/.local/
+
+# Local tooling and product build output
+/.serena/
+/build/
+/android/.gradle/
+/android/.kotlin/
+/android/app/build/
+/android/local.properties

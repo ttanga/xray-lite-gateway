@@ -144,7 +144,7 @@ inspect_routes() {
     done <<EOF
 $rule_rows
 EOF
-    table_rows=$(printf '%s\n' "$routes" | awk -v table="$TABLE" '{for(i=1;i<NF;i++) if ($i=="table" && $(i+1)==table) print}')
+    table_rows=$(printf '%s\n' "$routes" | awk -v table="$TABLE" '{$1=$1; for(i=1;i<NF;i++) if ($i=="table" && $(i+1)==table) print}')
     if [ -n "$table_rows" ]; then
         [ "$owned_network" = yes ] && [ "$table_rows" = "local default dev lo table $TABLE scope host" ] ||
             die "Conflicting contents of IPv4 table $TABLE"
