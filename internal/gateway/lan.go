@@ -19,7 +19,18 @@ const (
 	priority = "8020"
 )
 
+var runAndroidCommand = androidOutput
+
 func system(input, tool string, args ...string) (string, error) {
+	out, err := runAndroidCommand(input, tool, args...)
+	if err != nil {
+		// Command output can include arbitrary values from other applications.
+		return "", fmt.Errorf("Android command failed: %s", tool)
+	}
+	return out, nil
+}
+
+func androidOutput(input, tool string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/system/bin/"+tool, args...)
@@ -28,11 +39,7 @@ func system(input, tool string, args ...string) (string, error) {
 		cmd.Stdin = strings.NewReader(input)
 	}
 	out, err := cmd.Output()
-	if err != nil {
-		// Command output can include arbitrary values from other applications.
-		return "", fmt.Errorf("Android command failed: %s", tool)
-	}
-	return string(out), nil
+	return string(out), err
 }
 
 type plan struct {
@@ -412,11 +419,12 @@ func (p plan) verifyRoute() error {
 var legacyProcess = regexp.MustCompile(`(/pixel6a-gateway/|/p6a-mc-test/)[^ ]*(watchdog|boot-gateway|gatewayd-supervise|gatewayd)`)
 var legacyChain = regexp.MustCompile(`(^|\s)(P6A_[A-Z0-9_]+|XLG_(FORWARD|INPUT|CAPTURE))(\s|$)`)
 
-func checkConflicts(allowedXray int) error {
+func checkConflicts(xray string, allowedXray int) error {
 	out, err := system("", "ps", "-A", "-o", "PID,NAME,ARGS")
 	if err != nil {
 		return err
 	}
+	installed, _ := os.Stat(xray)
 	for line := range strings.Lines(out) {
 		f := strings.Fields(line)
 		if len(f) < 3 {
@@ -431,7 +439,13 @@ func checkConflicts(allowedXray int) error {
 			return fmt.Errorf("Pixel Gateway is active")
 		}
 		if pid != allowedXray && (f[1] == "xray" || strings.HasSuffix(f[2], "/xray")) {
-			return fmt.Errorf("an unmanaged Xray process is present; inspect it without sending signals")
+			path := "/proc/" + f[0] + "/exe"
+			executable, err := os.Readlink(path)
+			image, _ := os.Stat(path)
+			if executable == xray || executable == xray+" (deleted)" || (err != nil && f[2] == xray) ||
+				(installed != nil && image != nil && os.SameFile(installed, image)) {
+				return fmt.Errorf("an unmanaged copy of the installed Xray is still present")
+			}
 		}
 	}
 	for _, pair := range [][2]string{{"iptables", "filter"}, {"iptables", "mangle"}, {"iptables", "nat"}, {"ip6tables", "filter"}} {

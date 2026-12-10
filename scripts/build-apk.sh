@@ -30,7 +30,9 @@ esac
 cp build/xray-lite build/apk-input/xray-lite
 COPYFILE_DISABLE=1 tar --format=ustar -cf build/apk-assets/components.tar -C build/apk-input xray-lite xray
 unzip -p "$archive" LICENSE > build/apk-assets/xray-LICENSE
-cp packaging/install.sh build/apk-assets/install.sh
+cat packaging/common.sh packaging/install.sh > build/apk-assets/install.sh
+cp build/controller-version build/apk-assets/controller-version
+printf '%s\n' "${XRAY_VERSION:-26.11.9}" > build/apk-assets/xray-version
 if [ -z "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" ] &&
    [ -d "$HOME/Library/Android/sdk" ]; then
     export ANDROID_HOME="$HOME/Library/Android/sdk"

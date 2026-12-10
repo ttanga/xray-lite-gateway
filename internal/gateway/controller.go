@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -18,9 +18,19 @@ var Version = "0.2.0-dev"
 
 const Home = "/data/adb/xray-lite/product"
 
+var errReservedPort = errors.New("listener port is reserved for the local API")
+
 var regexpVersion = regexp.MustCompile(`^[0-9]+(\.[0-9]+){1,3}([-+][A-Za-z0-9.-]+)?$`)
 
 type status struct {
+	Desired        bool     `json:"desired_running"`
+	Recovering     bool     `json:"recovering"`
+	WaitingNetwork bool     `json:"waiting_network"`
+	LastError      string   `json:"last_error,omitempty"`
+	LowLatencyErr  string   `json:"low_latency_error,omitempty"`
+	APIVersion     int      `json:"api_version,omitempty"`
+	Controller     string   `json:"controller,omitempty"`
+	APIListening   bool     `json:"api_listening"`
 	Schema         int      `json:"schema"`
 	OK             bool     `json:"ok"`
 	State          string   `json:"state"`
@@ -44,7 +54,7 @@ type status struct {
 
 func baseStatus(state string) status {
 	return status{Schema: schema, OK: true, State: state, GatewayVersion: Version, Profiles: []string{},
-		Settings: defaults(), LowLatency: "not_requested"}
+		Settings: defaults(), LowLatency: "unknown"}
 }
 
 type controller struct {
@@ -53,6 +63,12 @@ type controller struct {
 	runningProfile, version string
 	failure                 string
 	llOwned, llUncertain    bool
+	apiListening            bool
+	desired, waitingNetwork bool
+	suspended               bool
+	retryAt, startedAt      time.Time
+	backoff                 time.Duration
+	lowLatencyError         string
 }
 
 type savedPlan struct {
@@ -150,21 +166,29 @@ func (c *controller) prepare(s Settings, saved *plan, ownedPID int) (plan, error
 	if err != nil {
 		return p, err
 	}
-	if saved != nil && !reflect.DeepEqual(p, *saved) {
-		return p, errors.New("LAN parameters changed; remove the client route and use cleanup before starting")
-	}
-	if err := checkConflicts(ownedPID); err != nil {
-		return p, err
-	}
-	if _, _, err := p.routes(saved != nil); err != nil {
-		return p, err
-	}
-	for _, f := range p.firewall() {
-		if _, err := f.inspect(saved != nil, false); err != nil {
+	current := p
+	if saved != nil {
+		if err := canMovePlan(*saved, p); err != nil {
 			return p, err
 		}
+		current = *saved
 	}
-	return p, nil
+	return p, c.inspectPlan(current, saved != nil, ownedPID)
+}
+
+func (c *controller) inspectPlan(p plan, owned bool, ownedPID int) error {
+	if err := checkConflicts(c.xray, ownedPID); err != nil {
+		return err
+	}
+	if _, _, err := p.routes(owned); err != nil {
+		return err
+	}
+	for _, f := range p.firewall() {
+		if _, err := f.inspect(owned, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *controller) preflight() error {
@@ -176,11 +200,18 @@ func (c *controller) preflight() error {
 	if err != nil {
 		return err
 	}
+	if s.LAN.Port == apiPort {
+		return errReservedPort
+	}
 	p, err := c.prepare(s, saved, c.pid())
 	if err != nil {
 		return err
 	}
-	for _, f := range p.firewall() {
+	firewall := p.firewall()
+	if saved != nil {
+		firewall[3] = saved.firewall()[3]
+	}
+	for _, f := range firewall {
 		if err := f.apply(false, true); err != nil {
 			return err
 		}
@@ -208,30 +239,13 @@ func guards(p plan) error {
 }
 
 func (c *controller) start() error {
-	saved, err := c.network()
-	if err != nil {
-		return err
-	}
-	if saved != nil {
-		if err := guards(*saved); err != nil {
-			return err
-		}
-	}
 	s, err := c.settings()
 	if err != nil {
 		return err
 	}
-	p, err := c.prepare(s, saved, c.pid())
+	p, err := c.reconcileLAN(s)
 	if err != nil {
 		return err
-	}
-	if saved == nil {
-		if err := writePrivate(filepath.Join(c.run, "lan.json"), savedPlan{schema, c.boot, p}); err != nil {
-			return errors.New("cannot save LAN ownership")
-		}
-		if err := guards(p); err != nil {
-			return err
-		}
 	}
 	var cfg []byte
 	var profile string
@@ -250,13 +264,13 @@ func (c *controller) start() error {
 	}
 	f := p.firewall()
 	if err := f[2].apply(false, false); err != nil {
-		return err
+		return errors.Join(err, c.quiesceCapture(&p))
 	}
 	if err := p.setRoutes(true); err != nil {
-		return err
+		return errors.Join(err, c.quiesceCapture(&p))
 	}
 	if err := p.verifyRoute(); err != nil {
-		return err
+		return errors.Join(err, c.quiesceCapture(&p))
 	}
 	if c.pid() == 0 {
 		c.child, err = startChild(xrayCommand(context.Background(), c.xray, cfg, "run", "-config", "stdin:"))
@@ -264,17 +278,16 @@ func (c *controller) start() error {
 			return errors.New("cannot start Xray")
 		}
 		c.runningProfile = profile
-		c.version = xrayVersion(c.xray)
+		c.startedAt = time.Now()
 	}
 	if err := c.waitListeners(p.Port); err != nil {
 		return errors.Join(err, c.stop(false))
 	}
 	if err := f[3].apply(false, false); err != nil {
-		return errors.Join(err, c.stop(false))
+		return err
 	}
-	c.failure = ""
 	if s.LowLatency {
-		return c.enableLowLatency()
+		c.lowLatencyError = errorText(c.enableLowLatency())
 	}
 	return nil
 }
@@ -333,7 +346,8 @@ func (c *controller) stop(clean bool) error {
 	}
 	c.child, c.runningProfile, c.failure = nil, "", ""
 	if p == nil {
-		return c.disableLowLatency()
+		c.lowLatencyError = errorText(c.disableLowLatency())
+		return nil
 	}
 	f := p.firewall()
 	if err := f[3].apply(true, false); err != nil {
@@ -345,21 +359,25 @@ func (c *controller) stop(clean bool) error {
 	if err := f[2].apply(true, false); err != nil {
 		return err
 	}
-	powerErr := c.disableLowLatency()
+	c.lowLatencyError = errorText(c.disableLowLatency())
 	if clean {
 		if err := f[1].apply(true, false); err != nil {
-			return errors.Join(err, powerErr)
+			return err
 		}
 		if err := f[0].apply(true, false); err != nil {
-			return errors.Join(err, powerErr)
+			return err
 		}
-		return errors.Join(os.Remove(filepath.Join(c.run, "lan.json")), powerErr)
+		return os.Remove(filepath.Join(c.run, "lan.json"))
 	}
-	return powerErr
+	return nil
 }
 
 func (c *controller) report() status {
 	s := baseStatus("stopped")
+	s.APIVersion, s.Controller, s.APIListening = apiVersion, "running", c.apiListening
+	s.Desired, s.WaitingNetwork = c.desired, c.waitingNetwork
+	s.Recovering, s.LastError = !c.retryAt.IsZero(), c.failure
+	s.LowLatencyErr = c.lowLatencyError
 	var err error
 	s.Settings, err = c.settings()
 	if err != nil {
@@ -420,43 +438,59 @@ func (c *controller) report() status {
 	if s.PID != 0 && !c.child.running() {
 		s.State, s.Message, s.PID, s.RunningProfile, s.Listeners = "error", c.child.exitMessage(), 0, "", false
 	}
-	if s.Settings.LowLatency || c.llOwned || c.llUncertain {
-		if mode, err := wifiMode(); err != nil {
-			s.LowLatency = "unknown"
-		} else if mode == "4" {
-			s.LowLatency = "verified"
-		} else {
-			s.LowLatency = "inactive"
-		}
+	if c.desired && c.waitingNetwork {
+		s.State = "waiting_network"
+	} else if c.desired && s.Recovering {
+		s.State = "recovering"
+	}
+	if mode, err := wifiMode(); err != nil {
+		s.LowLatency = "unknown"
+	} else if mode == "4" {
+		s.LowLatency = "verified"
+	} else {
+		s.LowLatency = "inactive"
+		c.llOwned = false
 	}
 	return s
 }
 
 func (c *controller) configure(data []byte) error {
+	old, oldErr := c.settings()
 	s := defaults()
-	s.Schema = 0
+	s.Schema, s.Autostart = 0, old.Autostart
 	if err := decode(data, &s); err != nil {
 		return err
 	}
 	if err := s.validate(); err != nil {
 		return err
 	}
+	if s.LAN.Port == apiPort {
+		return errReservedPort
+	}
 	p, err := c.network()
 	if err != nil {
 		return err
 	}
-	old, err := c.settings()
-	if err == nil && p != nil && old.LAN != s.LAN {
+	if oldErr == nil && p != nil && old.LAN != s.LAN {
 		return errors.New("remove the client route and use cleanup before changing LAN settings")
+	}
+	if s.Autostart {
+		if err := installService(); err != nil {
+			return err
+		}
 	}
 	if err := writePrivate(filepath.Join(c.home, "settings.json"), s); err != nil {
 		return errors.New("cannot save private settings")
 	}
-	if !s.LowLatency {
-		return c.disableLowLatency()
+	if s.Autostart && !c.suspended {
+		if err := startSupervisor(); err != nil {
+			return err
+		}
 	}
-	if c.pid() != 0 {
-		return c.enableLowLatency()
+	if !s.LowLatency {
+		c.lowLatencyError = errorText(c.disableLowLatency())
+	} else if c.pid() != 0 {
+		c.lowLatencyError = errorText(c.enableLowLatency())
 	}
 	return nil
 }
@@ -513,11 +547,20 @@ func wifiMode() (string, error) {
 }
 
 func lowLatencyMode() (string, error) {
-	help, err := system("", "cmd", "wifi", "help")
-	if err != nil || !strings.Contains(help, "force-low-latency-mode") {
+	help, err := androidOutput("", "cmd", "wifi", "help")
+	if !wifiHelpSupportsLowLatency(help, err) {
 		return "", errors.New("Wi-Fi Low Latency command is unavailable")
 	}
 	return wifiMode()
+}
+
+func wifiHelpSupportsLowLatency(help string, err error) bool {
+	if err == nil {
+		return strings.Contains(help, "force-low-latency-mode")
+	}
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 255 &&
+		(strings.Contains(help, "force-low-latency-mode") || strings.Contains(string(exit.Stderr), "force-low-latency-mode"))
 }
 
 func (c *controller) enableLowLatency() error {

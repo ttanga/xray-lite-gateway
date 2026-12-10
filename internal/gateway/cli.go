@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -33,9 +32,62 @@ func CLI(args []string, input io.Reader, output, stderr io.Writer) int {
 		return 0
 	}
 	action := args[0]
-	if action == "_serve" && len(args) == 1 && supportedDevice() {
-		if err := serve(); err != nil {
-			fmt.Fprintln(stderr, err)
+	if action == "_api-version" && len(args) == 1 {
+		fmt.Fprintln(output, apiVersion)
+		return 0
+	}
+	if action == "_bootstrap" && (len(args) == 1 || (len(args) == 2 && args[1] == "update")) && supportedDevice() {
+		syscall.Umask(077)
+		paused := false
+		if len(args) == 2 {
+			run, err := safeRuntime()
+			if err != nil {
+				fmt.Fprintln(stderr, "XLG_ERROR controller_start 1")
+				return 1
+			}
+			c, err := openController(run)
+			if err == nil {
+				paused, err = c.paused()
+			}
+			if err != nil {
+				fmt.Fprintln(stderr, "XLG_ERROR controller_start 1")
+				return 1
+			}
+		}
+		if !paused {
+			s, err := call(request{Schema: schema, Action: "status"})
+			if err != nil || s.APIVersion != apiVersion {
+				fmt.Fprintln(stderr, "XLG_ERROR controller_start 1")
+				return 1
+			}
+		}
+		var token string
+		if err := readPrivate(filepath.Join(Home, "api-token.json"), &token); err != nil {
+			fmt.Fprintln(stderr, "XLG_ERROR token_read 1")
+			return 1
+		}
+		fmt.Fprintln(output, "XLG_TOKEN "+token)
+		return 0
+	}
+	if (action == "_serve" || action == "_supervise" || action == "_replace") && supportedDevice() {
+		var err error
+		switch {
+		case action == "_serve" && (len(args) == 1 || (len(args) == 2 && args[1] == "autonomous")):
+			err = serve(len(args) == 2)
+		case action == "_supervise" && len(args) == 1:
+			err = supervise()
+		case action == "_replace" && len(args) == 3:
+			err = replaceComponents(args[1], args[2])
+		default:
+			err = errors.New("invalid internal operation")
+		}
+		if err != nil {
+			var failure updateError
+			if errors.As(err, &failure) {
+				fmt.Fprintf(stderr, "XLG_ERROR %s 1\n", failure.step)
+			} else {
+				fmt.Fprintln(stderr, err)
+			}
 			return 1
 		}
 		return 0
@@ -130,17 +182,12 @@ func call(req request) (status, error) {
 	socket := filepath.Join(run, "control.sock")
 	conn, err := net.DialTimeout("unix", socket, time.Second)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
-		path := filepath.Join(Home, "bin", "xray-lite")
-		if err := private(path, 0700); err != nil {
-			return s, errors.New("controller executable is missing or unsafe")
+		if req.Action == "shutdown" {
+			return shutdownAbsent(run)
 		}
-		cmd := exec.Command(path, "_serve")
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		cmd.Env = []string{"PATH=/system/bin:/system/xbin", "LC_ALL=C"}
-		if err := cmd.Start(); err != nil {
-			return s, errors.New("cannot launch the local controller")
+		if err := launch("_serve"); err != nil {
+			return s, err
 		}
-		_ = cmd.Process.Release()
 		until := time.Now().Add(3 * time.Second)
 		for time.Now().Before(until) {
 			conn, err = net.DialTimeout("unix", socket, time.Second)
@@ -153,6 +200,11 @@ func call(req request) (status, error) {
 	if err != nil {
 		return s, errors.New("cannot reach the private controller socket")
 	}
+	return sendCommand(conn, req)
+}
+
+func sendCommand(conn net.Conn, req request) (status, error) {
+	var s status
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(150 * time.Second))
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
@@ -173,104 +225,53 @@ func openController(run string) (*controller, error) {
 		xray: filepath.Join(Home, "bin", "xray")}, nil
 }
 
-func serve() error {
-	// Xray receives SIGKILL on creator-thread death. Keep this thread for the
-	// whole controller lifetime, including every exec of its managed child.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	syscall.Umask(077)
-	run, err := safeRuntime()
-	if err != nil {
-		return err
-	}
-	c, err := openController(run)
-	if err != nil {
-		return err
-	}
-	lockPath := filepath.Join(run, "controller.lock")
-	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
-	if err != nil {
-		return errors.New("cannot open controller lock")
-	}
-	defer lock.Close()
-	if err := private(lockPath, 0600); err != nil {
-		return errors.New("unsafe controller lock")
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return errors.New("another controller already holds the lock")
-	}
-	socket := filepath.Join(run, "control.sock")
-	if info, err := os.Lstat(socket); err == nil {
-		if info.Mode()&os.ModeType != os.ModeSocket {
-			return errors.New("controller socket path is occupied")
-		}
-		if err := os.Remove(socket); err != nil {
-			return errors.New("cannot remove stale controller socket")
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return errors.New("cannot inspect controller socket")
-	}
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		return errors.New("cannot bind controller socket")
-	}
-	defer listener.Close()
-	if err := private(socket, os.ModeSocket|0700); err != nil {
-		return errors.New("unsafe controller socket")
-	}
-	if err := os.Chmod(socket, 0600); err != nil {
-		return errors.New("cannot restrict controller socket permissions")
-	}
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			return err
-		}
-		shutdown := c.handle(conn)
-		conn.Close()
-		if shutdown {
-			return nil
-		}
-	}
-}
-
-func (c *controller) handle(conn net.Conn) bool {
-	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	var req request
-	d := json.NewDecoder(io.LimitReader(conn, maxJSON+1024))
-	d.DisallowUnknownFields()
+func (c *controller) execute(req request) (status, bool) {
 	var err error
-	if d.Decode(&req) != nil || req.Schema != schema {
-		err = errors.New("invalid controller request")
-	} else {
-		switch req.Action {
-		case "status":
-		case "preflight":
-			err = c.preflight()
-		case "start":
-			err = c.start()
-		case "stop", "cleanup", "shutdown":
-			err = c.stop(req.Action == "cleanup")
-		case "crash-xray":
-			err = c.crashXray()
-		case "restart":
-			if err = c.stop(false); err == nil {
-				err = c.start()
+	switch req.Action {
+	case "status":
+	case "preflight":
+		err = c.preflight()
+	case "start", "restart":
+		if err = c.setDesired(true); err == nil {
+			if err = c.resume(); err == nil {
+				if req.Action == "restart" {
+					err = c.stop(false)
+				}
+				if err == nil {
+					err = c.attemptStart(time.Now())
+				} else {
+					c.scheduleRetry(time.Now(), err)
+				}
 			}
-		case "check":
-			s, err := c.check()
-			writeResponse(conn, s, err)
-			return false
-		case "configure":
-			err = c.configure(req.Data)
-		case "import", "select":
-			err = c.updateProfiles(req.Action, req.Data)
-		default:
-			err = errors.New("unsupported controller command")
 		}
+	case "stop", "cleanup":
+		err = errors.Join(c.setDesired(false), c.stop(req.Action == "cleanup"))
+	case "shutdown", "_maintenance":
+		if req.Action == "shutdown" {
+			err = c.pause()
+		}
+		if err == nil {
+			c.suspended = true
+			c.clearRetry()
+			err = c.stop(false)
+		}
+	case "crash-xray":
+		err = c.crashXray()
+	case "check":
+		s, err := c.check()
+		if err != nil {
+			s.OK, s.Message = false, err.Error()
+		}
+		return s, false
+	case "configure":
+		err = c.configure(req.Data)
+	case "import", "select":
+		err = c.updateProfiles(req.Action, req.Data)
+	default:
+		err = errors.New("unsupported controller command")
 	}
 	switch req.Action {
-	case "start", "restart", "stop", "cleanup", "shutdown", "configure":
+	case "stop", "cleanup", "shutdown", "_maintenance", "configure":
 		c.failure = ""
 		if err != nil {
 			c.failure = err.Error()
@@ -280,16 +281,10 @@ func (c *controller) handle(conn net.Conn) bool {
 	if err == nil && (req.Action == "start" || req.Action == "restart") && s.State != "running" {
 		err = errors.New(s.Message)
 	}
-	writeResponse(conn, s, err)
-	return req.Action == "shutdown" && err == nil
-}
-
-func writeResponse(conn net.Conn, s status, err error) {
 	if err != nil {
 		s.OK, s.Message = false, err.Error()
 	}
-	_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-	_ = json.NewEncoder(conn).Encode(s)
+	return s, (req.Action == "shutdown" || req.Action == "_maintenance") && err == nil
 }
 
 func (c *controller) check() (status, error) {

@@ -1,21 +1,14 @@
-# Magisk root shell. stdin is the new executable.
-# Keep this script free of apostrophes for adb shell command quoting.
-set -eu
-umask 077
-[ "$(id -u)" = 0 ]
-root=/data/adb/xray-lite
-product=$root/product
-bin=$product/bin
-for dir in "$root" "$product" "$bin"; do
-    [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -c "%u:%a" "$dir")" = "0:700" ] || exit 1
-done
-exec 9>"$root/.product-install.lock"
-flock -w 5 -x 9
-tmp=$(mktemp "$bin/.xray-lite.XXXXXX")
-trap "rm -f \"$tmp\"" EXIT
-cat > "$tmp"
-chmod 700 "$tmp"
-"$tmp" version
-"$bin/xray-lite" shutdown
-mv -f "$tmp" "$bin/xray-lite"
+# Append to common.sh. stdin is the new controller executable.
+lock_install
+step=installed_paths
+private_dir "$product"
+private_dir "$bin"
+make_stage
+step=copy_controller
+cat > "$stage/bin/xray-lite"
+verify_component "$stage/bin/xray-lite" controller
+step=activate
+"$stage/bin/xray-lite" _replace "$stage/bin" controller
+step=verify_installed_controller
+private_exe "$bin/xray-lite"
 "$bin/xray-lite" version

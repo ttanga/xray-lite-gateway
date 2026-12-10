@@ -1,25 +1,52 @@
-# Magisk root shell. stdin is the APK's bundled components.tar.
-set -eu
-umask 077
-[ "$(id -u)" = 0 ]
-root=/data/adb/xray-lite
-product=$root/product
-if [ ! -d "$root" ]; then
-    mkdir -m 700 "$root"
+# Append to common.sh and run through Magisk. stdin is the bundled components.tar.
+mode=${1:-fresh}
+if [ "$mode" = initialize ] && { [ -e "$product" ] || [ -L "$product" ]; }; then
+    step=installed_paths
+    private_dir "$product"
+    private_dir "$bin"
+    if ! private_exe "$bin/xray-lite"; then
+        printf "repair\n"
+        exit 0
+    fi
+    if [ "$("$bin/xray-lite" _api-version 2>/dev/null || true)" = 1 ]; then
+        if private_exe "$bin/xray"; then
+            printf "link_required\n"
+        else
+            printf "repair\n"
+        fi
+    else
+        printf "legacy\n"
+    fi
+    exit 0
 fi
-[ ! -L "$root" ] && [ "$(stat -c "%u:%a" "$root")" = "0:700" ] || exit 1
-exec 9>"$root/.product-install.lock"
-flock -w 5 -x 9
-[ ! -e "$product" ] && [ ! -L "$product" ] || exit 1
-stage=$(mktemp -d "$root/.product.XXXXXX")
-trap 'rm -f "$stage/bin/xray-lite" "$stage/bin/xray"; rmdir "$stage/bin" "$stage" 2>/dev/null || true' EXIT
-mkdir -m 700 "$stage/bin"
-tar -xf - -C "$stage/bin" xray-lite xray
-for component in "$stage/bin/xray-lite" "$stage/bin/xray"; do
-    [ -f "$component" ] && [ ! -L "$component" ] || exit 1
-    chmod 700 "$component"
-done
-"$stage/bin/xray-lite" version >/dev/null 2>&1
-"$stage/bin/xray" version >/dev/null 2>&1
-mv "$stage" "$product"
-trap - EXIT
+
+lock_install
+step=product_path
+case "$mode" in
+    fresh|initialize)
+        if [ -e "$product" ] || [ -L "$product" ]; then
+            exit 65
+        fi
+        ;;
+    update) private_dir "$product"; private_dir "$bin" ;;
+    *) exit 2 ;;
+esac
+make_stage
+step=extract
+tar -xf - -C "$stage/bin" xray-lite xray >/dev/null 2>&1
+verify_component "$stage/bin/xray-lite" controller
+verify_component "$stage/bin/xray" xray
+if [ "$mode" != update ]; then
+    step=publish
+    mv "$stage" "$product"
+    stage=
+    if [ "$mode" = initialize ]; then
+        step=launch_and_link
+        "$bin/xray-lite" _bootstrap
+    fi
+else
+    step=activate
+    "$stage/bin/xray-lite" _replace "$stage/bin" both
+    step=launch_and_link
+    "$bin/xray-lite" _bootstrap update
+fi

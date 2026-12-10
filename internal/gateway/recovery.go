@@ -1,0 +1,206 @@
+package gateway
+
+import (
+	"errors"
+	"io/fs"
+	"path/filepath"
+	"reflect"
+	"time"
+)
+
+const monitorInterval = 7 * time.Second
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func desiredAt(home string) (bool, error) {
+	var desired bool
+	err := readPrivate(filepath.Join(home, "intent.json"), &desired)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, errors.New("cannot read the private Gateway intent")
+	}
+	return desired, nil
+}
+
+func (c *controller) setDesired(desired bool) error {
+	if desired {
+		profiles, err := c.profiles()
+		if err != nil {
+			return err
+		}
+		if profiles.Active == "" {
+			return errors.New("import and select a VPN profile")
+		}
+	}
+	// Cancel retries on Stop even if persisting the change fails.
+	if !desired {
+		c.desired = false
+		c.clearRetry()
+	}
+	if err := writePrivate(filepath.Join(c.home, "intent.json"), desired); err != nil {
+		return errors.New("cannot persist the Gateway intent")
+	}
+	c.desired = desired
+	c.clearRetry()
+	return nil
+}
+
+func (c *controller) clearRetry() {
+	c.waitingNetwork = false
+	c.retryAt = time.Time{}
+	c.backoff = 0
+	c.failure = ""
+}
+
+func (c *controller) scheduleRetry(now time.Time, err error) {
+	c.failure = err.Error()
+	if c.backoff == 0 {
+		c.backoff = 2 * time.Second
+	} else {
+		c.backoff = min(c.backoff*2, 30*time.Second)
+	}
+	c.retryAt = now.Add(c.backoff)
+}
+
+// quiesceCapture retains both FORWARD guards and the routing ownership record.
+// If capture cannot be removed safely, stop only our own child.
+func (c *controller) quiesceCapture(p *plan) error {
+	if p == nil {
+		return c.child.stop(3 * time.Second)
+	}
+	if err := p.firewall()[3].apply(true, false); err != nil {
+		return errors.Join(err, c.child.stop(3*time.Second))
+	}
+	return nil
+}
+
+func (c *controller) reconcileLAN(s Settings) (plan, error) {
+	var p plan
+	saved, err := c.network()
+	if err != nil {
+		return p, errors.Join(err, c.quiesceCapture(nil))
+	}
+	if saved != nil {
+		if err := guards(*saved); err != nil {
+			return p, errors.Join(err, c.quiesceCapture(saved))
+		}
+	}
+	p, err = observe(s.LAN)
+	return c.reconcileObserved(p, saved, err)
+}
+
+func (c *controller) reconcileObserved(p plan, saved *plan, err error) (plan, error) {
+	c.waitingNetwork = err != nil
+	if err != nil {
+		return p, errors.Join(err, c.quiesceCapture(saved))
+	}
+	if p.Port == apiPort {
+		return p, errors.Join(errReservedPort, c.quiesceCapture(saved))
+	}
+	changed := saved != nil && !reflect.DeepEqual(*saved, p)
+	if changed {
+		if err := c.quiesceCapture(saved); err != nil {
+			return p, err
+		}
+		if err := canMovePlan(*saved, p); err != nil {
+			return p, err
+		}
+	}
+	if err := c.inspectPlan(p, saved != nil, c.pid()); err != nil {
+		return p, errors.Join(err, c.quiesceCapture(saved))
+	}
+	if changed || saved == nil {
+		if err := writePrivate(filepath.Join(c.run, "lan.json"), savedPlan{schema, c.boot, p}); err != nil {
+			return p, errors.New("cannot save LAN ownership")
+		}
+		if saved == nil {
+			if err := guards(p); err != nil {
+				return p, err
+			}
+		}
+	}
+	return p, nil
+}
+
+func canMovePlan(old, next plan) error {
+	// Both guards, the listener guard and policy routes must still describe
+	// the same resources. Capture has already been removed from the old plan.
+	if old.Interface != next.Interface || old.Port != next.Port {
+		return errors.New("LAN interface or listener port changed; remove the client routes and use cleanup")
+	}
+	return nil
+}
+
+func (c *controller) attemptStart(now time.Time) error {
+	err := c.start()
+	if err != nil {
+		c.scheduleRetry(now, err)
+	} else {
+		c.retryAt = time.Time{}
+		c.failure = ""
+		c.waitingNetwork = false
+	}
+	return err
+}
+
+// maintain runs on the same OS thread as CLI and HTTP commands. It never uses
+// remote VPN availability as a signal to restart Xray.
+func (c *controller) maintain(now time.Time, sample bool, previous status) bool {
+	if !c.desired || c.suspended {
+		return false
+	}
+	if c.pid() != 0 && now.Sub(c.startedAt) >= time.Minute && c.retryAt.IsZero() {
+		c.backoff = 0
+	}
+	if !c.retryAt.IsZero() {
+		if !now.Before(c.retryAt) {
+			_ = c.attemptStart(now)
+			return true
+		} else if sample {
+			// Keep guards in place even when Xray retries are backed off.
+			if p, err := c.network(); err == nil && p != nil {
+				if err := guards(*p); err != nil {
+					c.failure = errorText(errors.Join(err, c.quiesceCapture(p)))
+				}
+			}
+		}
+		return false
+	}
+	if c.pid() == 0 {
+		if c.child != nil {
+			c.scheduleRetry(now, errors.New(c.child.exitMessage()))
+		} else {
+			_ = c.attemptStart(now)
+		}
+		return false
+	}
+	if !sample {
+		return false
+	}
+	s, err := c.settings()
+	if err != nil {
+		p, _ := c.network()
+		c.scheduleRetry(now, errors.Join(err, c.quiesceCapture(p)))
+		return true
+	}
+	saved, err := c.network()
+	if err != nil {
+		c.scheduleRetry(now, errors.Join(err, c.quiesceCapture(nil)))
+		return true
+	}
+	current, err := observe(s.LAN)
+	if err == nil && saved != nil && reflect.DeepEqual(current, *saved) &&
+		previous.PID != 0 && previous.GuardIPv4 && previous.GuardIPv6 && previous.Capture &&
+		previous.ListenerGuard && previous.PolicyRouting && previous.Listeners && current.verifyRoute() == nil {
+		return false
+	}
+	_ = c.attemptStart(now)
+	return true
+}

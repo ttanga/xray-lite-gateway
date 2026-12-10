@@ -38,6 +38,7 @@ type Settings struct {
 	Schema     int  `json:"schema"`
 	LAN        LAN  `json:"lan"`
 	LowLatency bool `json:"low_latency"`
+	Autostart  bool `json:"autostart"`
 }
 
 func defaults() Settings {
@@ -239,7 +240,7 @@ func private(path string, mode os.FileMode) error {
 		return err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(stat.Uid) != os.Geteuid() || info.Mode() != mode {
+	if !ok || int(stat.Uid) != os.Geteuid() || (os.Geteuid() == 0 && stat.Gid != 0) || info.Mode() != mode {
 		return errors.New("incorrect owner, file type or permissions")
 	}
 	return nil
