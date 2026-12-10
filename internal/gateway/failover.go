@@ -96,6 +96,9 @@ type chainRun struct {
 	lost        int
 	failures    int
 	successes   []int
+	results []string
+	backupCursor int
+	backupAt time.Time
 	cursor      int
 	left        int
 	priorityDue bool
@@ -119,6 +122,7 @@ func (chain *chainRun) resetHealth() {
 	*chain = chainRun{name: chain.name, names: chain.names, profiles: chain.profiles,
 		active: -1, applied: -1, lost: -1, left: len(chain.names), successes: chain.successes}
 	clear(chain.successes)
+	chain.results = make([]string, len(chain.names))
 }
 
 func (chain *chainRun) nextProbe(now time.Time) (index int, traffic, ready bool) {
@@ -213,6 +217,7 @@ func (c *controller) exhaustChain(now time.Time) {
 type healthCheck struct {
 	index  int
 	active bool
+	background bool
 	child  *child
 	cancel context.CancelFunc
 	result chan bool
@@ -236,12 +241,18 @@ func (c *controller) startHealthCheck(now time.Time) {
 		return
 	}
 	index, active, ready := c.chain.nextProbe(now)
+	background := false
 	if !ready {
-		return
+		if c.chain.active < 0 || c.chain.active+1 >= len(c.chain.names) || now.Before(c.chain.backupAt) { return }
+		count := len(c.chain.names)-c.chain.active-1
+		index = c.chain.active+1+c.chain.backupCursor%count
+		c.chain.backupCursor++
+		c.chain.backupAt = now.Add(healthInterval)
+		background = true
 	}
 	socket := probeSocket(c.run, index)
 	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
-	check := &healthCheck{index: index, active: active, child: c.child, cancel: cancel, result: make(chan bool, 1)}
+	check := &healthCheck{index: index, active: active, background: background, child: c.child, cancel: cancel, result: make(chan bool, 1)}
 	c.health = check
 	go func() {
 		defer cancel()
@@ -258,6 +269,8 @@ func (c *controller) finishHealthCheck(now time.Time, check *healthCheck, health
 	if c.waitingNetwork || !c.retryAt.IsZero() || check.child != c.child || !check.child.running() {
 		return false
 	}
+	if healthy { c.chain.results[check.index] = "available" } else { c.chain.results[check.index] = "unavailable" }
+	if check.background { return true }
 	exhausted := c.chain.exhausted
 	if c.applyProbe(now, check.index, check.active, healthy) {
 		_ = c.attemptStart(now)

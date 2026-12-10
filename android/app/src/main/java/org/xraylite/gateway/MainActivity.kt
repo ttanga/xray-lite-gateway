@@ -325,6 +325,7 @@ private fun UpdateDot() {
 private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSONObject?, (ScreenState) -> Unit) -> Unit) {
     var addMenu by remember { mutableStateOf(false) }
     var profileMenu by remember { mutableStateOf<String?>(null) }
+    var deleting by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf(false) }
     var link by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
@@ -415,6 +416,15 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
             }
         }
     }
+    deleting?.let { name ->
+        AlertDialog(onDismissRequest = { deleting = null }, title = { Text("Delete $name?") },
+            text = { Text("Profiles used by a chain or running Gateway cannot be deleted.") },
+            confirmButton = { TextButton(onClick = {
+                deleting = null
+                submit(Action.DELETE, JSONObject().put("name", name)) {}
+            }) { Text("Delete") } },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } })
+    }
     val green = androidx.compose.ui.graphics.Color(0xFF237D59)
     for (profile in names) {
         val selected = profile == active
@@ -433,10 +443,19 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                                 profileMenu = null
                                 submit(Action.SELECT, JSONObject().put("name", profile)) {}
                             })
+                            DropdownMenuItem(text = { Text("Delete") }, onClick = { profileMenu = null; deleting = profile })
                         }
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    val health = status.optJSONObject("profile_health")?.optString(profile)
+                    val (label, color) = when (health) {
+                        "available" -> "Available" to green
+                        "unavailable" -> "Unavailable" to MaterialTheme.colorScheme.error
+                        "checking" -> "Checking" to androidx.compose.ui.graphics.Color(0xFFE0A040)
+                        else -> "Not checked" to MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Text("● $label", color = color)
                     if (selected) Text("Selected", color = green)
                     if (isRunning) Text("● Running", color = green)
                     else if (profile == running) Text("Not running", color = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -38,6 +38,7 @@ type status struct {
 	XrayVersion      string              `json:"xray_version"`
 	ActiveProfile    string              `json:"active_profile"`
 	RunningProfile   string              `json:"running_profile"`
+	ProfileHealth map[string]string `json:"profile_health"`
 	Profiles         []string            `json:"profiles"`
 	ActiveChain      string              `json:"active_chain"`
 	RunningChain     string              `json:"running_chain"`
@@ -463,6 +464,11 @@ func (c *controller) report() status {
 	s.FailoverEvents = append(s.FailoverEvents, c.failoverEvents...)
 	if c.chain != nil {
 		s.RunningChain = c.chain.name
+		s.ProfileHealth = make(map[string]string)
+		for i, name := range c.chain.names {
+			if i < len(c.chain.results) { s.ProfileHealth[name] = c.chain.results[i] }
+			if c.health != nil && c.health.index == i { s.ProfileHealth[name] = "checking" }
+		}
 	}
 	var err error
 	s.Settings, err = c.settings()
@@ -621,6 +627,23 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 	profiles, err := c.profiles()
 	if err != nil {
 		return err
+	}
+	if action == "delete" {
+		if req.Chain || req.Link != "" { return errors.New("invalid delete request") }
+		if _, ok := profiles.Entries[req.Name]; !ok { return errors.New("VPN profile does not exist") }
+		for name, members := range profiles.Chains {
+			if slices.Contains(members, req.Name) { return fmt.Errorf("Profile is used by chain %s", name) }
+		}
+		if c.runningProfile == req.Name || (c.chain != nil && slices.Contains(c.chain.names, req.Name)) { return errors.New("Stop or restart Gateway before deleting this profile") }
+		delete(profiles.Entries, req.Name)
+		if profiles.Active == req.Name {
+			profiles.Active = ""
+			var names []string
+			for name := range profiles.Entries { names = append(names, name) }
+			slices.Sort(names)
+			if len(names) > 0 { profiles.Active = names[0] }
+		}
+		return c.saveProfiles(profiles)
 	}
 	if action == "import" {
 		if req.Chain {

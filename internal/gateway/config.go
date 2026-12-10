@@ -79,6 +79,8 @@ type Profile struct {
 	ALPN        []string `json:"alpn,omitempty"`
 	PublicKey   string   `json:"public_key,omitempty"`
 	ShortID     string   `json:"short_id,omitempty"`
+	SpiderX string `json:"spider_x,omitempty"`
+	PQVerify string `json:"pq_verify,omitempty"`
 }
 
 type Profiles struct {
@@ -104,7 +106,7 @@ func (p Profile) validate() error {
 	}
 	switch p.Security {
 	case "tls":
-		if p.PublicKey != "" || p.ShortID != "" {
+		if p.PublicKey != "" || p.ShortID != "" || p.SpiderX != "" || p.PQVerify != "" {
 			return errors.New("unexpected REALITY settings in TLS profile")
 		}
 		if len(p.ALPN) > 2 || (len(p.ALPN) == 2 && p.ALPN[0] == p.ALPN[1]) {
@@ -153,10 +155,13 @@ func importVLESS(link string) (Profile, error) {
 			return p, errors.New("duplicate VLESS URL parameter")
 		}
 		switch k {
-		case "security", "type", "flow", "encryption", "headerType", "sni", "fp", "pbk", "sid", "spx", "allowInsecure", "alpn":
+		case "security", "type", "flow", "encryption", "headerType", "sni", "fp", "pbk", "sid", "spx", "allowInsecure", "alpn", "support-x25519mlkem768", "pqv":
 		default:
 			return p, errors.New("unsupported VLESS URL parameter")
 		}
+	}
+	if v := q.Get("support-x25519mlkem768"); v != "" && (q.Get("security") != "reality" || v != "true") {
+		return p, errors.New("unsupported REALITY ML-KEM hint")
 	}
 	if v := q.Get("type"); v != "" && v != "tcp" && v != "raw" {
 		return p, errors.New("unsupported VLESS transport")
@@ -171,7 +176,7 @@ func importVLESS(link string) (Profile, error) {
 	}
 	p = Profile{Server: u.Hostname(), Port: 443, SNI: q.Get("sni"), ID: strings.ToLower(u.User.Username()),
 		Security: q.Get("security"), Flow: q.Get("flow"), Fingerprint: q.Get("fp"),
-		PublicKey: q.Get("pbk"), ShortID: q.Get("sid")}
+		PublicKey: q.Get("pbk"), ShortID: q.Get("sid"), SpiderX: q.Get("spx"), PQVerify: q.Get("pqv")}
 	if strings.HasSuffix(u.Host, ":") {
 		return p, errors.New("invalid VLESS port")
 	}
@@ -187,9 +192,6 @@ func importVLESS(link string) (Profile, error) {
 	if v := q.Get("alpn"); v != "" {
 		p.ALPN = strings.Split(v, ",")
 	}
-	if v := q.Get("spx"); v != "" && (p.Security != "reality" || v != "/") {
-		return p, errors.New("unsupported REALITY spiderX")
-	}
 	if p.Security == "reality" && p.Fingerprint == "" {
 		p.Fingerprint = "chrome"
 	}
@@ -203,6 +205,9 @@ func vlessOutbound(p Profile, tag string) xrayObject {
 	if p.Security == "reality" {
 		stream["realitySettings"] = xrayObject{"serverName": p.SNI, "fingerprint": p.Fingerprint,
 			"password": p.PublicKey, "shortId": p.ShortID}
+		reality := stream["realitySettings"].(xrayObject)
+		if p.SpiderX != "" { reality["spiderX"] = p.SpiderX }
+		if p.PQVerify != "" { reality["mldsa65Verify"] = p.PQVerify }
 	} else {
 		tls := xrayObject{"serverName": p.SNI}
 		if p.Fingerprint != "" {
