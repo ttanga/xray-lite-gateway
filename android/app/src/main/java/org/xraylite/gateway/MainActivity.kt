@@ -7,7 +7,6 @@ import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.foundation.clickable
 import androidx.compose.animation.animateColorAsState
@@ -112,6 +111,9 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
             try {
                 requests.withLock {
                     screen = withContext(Dispatchers.IO) { root.perform(action, data) }
+                    if (action == Action.SELECT && screen.status?.optBoolean("ok") == true && screen.status?.optBoolean("desired_running") == true && screen.status?.optBoolean("selection_pending") == true) {
+                        screen = withContext(Dispatchers.IO) { root.perform(Action.RESTART) }
+                    }
                     done(screen)
                 }
             } finally { if (showProgress) busy = false }
@@ -257,29 +259,39 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                             style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
                     }
                     if (status != null) {
-                        val shownChain = if (running && runningChain.isNotBlank()) runningChain else activeChain
+                        val shownChain = if (running) runningChain else activeChain
                         val shownProfile = if (running && actual.isNotBlank()) actual else active
+                        var choice by remember(active, activeChain) { mutableStateOf<Pair<String, Boolean>?>(null) }
+                        var picker by remember { mutableStateOf(false) }
                         OutlinedCard(Modifier.fillMaxWidth(), border = androidx.compose.foundation.BorderStroke(1.dp,
                             if (running) green else MaterialTheme.colorScheme.outlineVariant)) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(if (shownChain.isBlank()) "VPN profile" else "VPN chain", style = MaterialTheme.typography.labelMedium)
-                                Text(shownChain.ifBlank { shownProfile }.ifBlank { "None" }, style = MaterialTheme.typography.titleLarge,
-                                    color = if (running && shownChain.isBlank()) green else MaterialTheme.colorScheme.onSurface)
-                                if (shownChain.isNotBlank()) {
-                                    val members = status.optJSONObject("chains")?.optJSONArray(shownChain).strings()
-                                    for ((index, member) in members.withIndex()) {
-                                        val inUse = running && member == actual
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Text(if (inUse) "●" else if (index == 0) "○" else "↓", color = if (inUse) green else MaterialTheme.colorScheme.onSurfaceVariant)
-                                            Text(member, color = if (inUse) green else MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
-                                            if (inUse) ProfileLatency(status, member)
-                                        }
+                                Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { picker = true }, verticalAlignment = Alignment.CenterVertically) {
+                                    Text(choice?.first ?: shownChain.ifBlank { shownProfile }.ifBlank { "None" }, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                                    Text(if (choice?.second ?: shownChain.isNotBlank()) "VPN chain" else "VPN profile", style = MaterialTheme.typography.labelMedium)
+                                    Icon(Icons.Filled.ExpandMore, "Choose VPN")
+                                    DropdownMenu(expanded = picker, onDismissRequest = { picker = false }) {
+                                        for (name in status.optJSONArray("profiles").strings()) DropdownMenuItem(text = { Text(name) }, onClick = { choice = if (activeChain.isBlank() && name == active) null else name to false; picker = false })
+                                        for (name in status.optJSONObject("chains")?.keys()?.asSequence()?.sorted()?.toList().orEmpty()) DropdownMenuItem(text = { Text("$name · Chain") }, onClick = { choice = if (name == activeChain) null else name to true; picker = false })
                                     }
-                                    if (running && actual.isNotBlank() && actual !in members) Text(actual, color = green)
                                 }
-                                if (running && shownChain.isBlank()) ProfileLatency(status, actual)
-                                if (running && actual.isNotBlank()) status.optJSONObject("profile_servers")?.optString(actual)?.takeIf { it.isNotBlank() }?.let {
-                                    Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                                val previewChain = choice?.let { if (it.second) it.first else "" } ?: shownChain
+                                val previewProfile = choice?.let { if (!it.second) it.first else "" } ?: shownProfile
+                                val members = if (previewChain.isNotBlank()) status.optJSONObject("chains")?.optJSONArray(previewChain).strings() else listOf(previewProfile).filter { it.isNotBlank() }
+                                for ((index, member) in members.withIndex()) {
+                                    val inUse = running && member == actual && choice == null
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(if (inUse) "●" else if (index == 0) "○" else "→", color = if (inUse) green else MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(member, color = if (inUse) green else MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
+                                        Text(status.optJSONObject("profile_servers")?.optString(member).orEmpty(), modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        if (inUse) ProfileLatency(status, member)
+                                    }
+                                }
+                                choice?.let { selected ->
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                        OutlinedButton(onClick = { choice = null }, enabled = !busy, modifier = Modifier.weight(1f)) { Text("Cancel") }
+                                        Button(onClick = { run(Action.SELECT, JSONObject().put("name", selected.first).put("chain", selected.second)) { next -> if (next.status?.optBoolean("ok") == true) choice = null } }, enabled = !busy, modifier = Modifier.weight(1f)) { Text("Apply") }
+                                    }
                                 }
                                 TrafficPanel(status, null)
                                 if (selectionPending) Text("VPN selection changed. Apply to switch.", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -523,7 +535,6 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                 }
                 Box(Modifier.width(64.dp), contentAlignment = Alignment.Center) { ProfileLatency(status, profile) }
                 IconButton(onClick = { expandedProfiles = if (profile in expandedProfiles) expandedProfiles - profile else expandedProfiles + profile }, modifier = Modifier.size(48.dp)) { Icon(if (profile in expandedProfiles) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, if (profile in expandedProfiles) "Collapse statistics" else "Expand statistics") }
-                IconButton(onClick = { submit(Action.PROBE, JSONObject().put("name", profile)) {} }, enabled = enabled, modifier = Modifier.size(40.dp).semantics { contentDescription = "Check $profile" }) { Icon(Icons.Filled.Refresh, "Check profile") }
                 IconButton(onClick = { profileMenu = profile }, enabled = enabled, modifier = Modifier.size(48.dp)) { Icon(Icons.Filled.MoreVert, "Profile options") }
             }
             if (profile in expandedProfiles) Column(Modifier.padding(12.dp)) { TrafficPanel(status, profile) }
@@ -604,7 +615,7 @@ private fun ChainEditor(
     Text(if (originalName.isBlank()) "Add VPN chain" else "Edit VPN chain",
         style = MaterialTheme.typography.headlineSmall)
     OutlinedTextField(name, { name = it }, label = { Text("Chain name") },
-        supportingText = { Text(if (duplicate) "This chain name already exists." else "Up to 64 characters.") },
+        supportingText = if (duplicate) ({ Text("This chain name already exists.") }) else null,
         enabled = enabled, isError = duplicate, singleLine = true, modifier = Modifier.fillMaxWidth())
     Text("First profile has the highest priority.")
     for ((index, profile) in order.withIndex()) {
@@ -636,7 +647,7 @@ private fun ChainEditor(
             submit(Action.SAVE_CHAIN, JSONObject().put("name", name.trim()).put("original_name", originalName).put("profiles", JSONArray(order))) { next ->
                 if (next.status?.optBoolean("ok") == true) close()
             }
-        }, enabled = enabled && !duplicate && name.trim().isNotEmpty() && name.trim().codePointCount(0, name.trim().length) <= 64 && name.none { it.isISOControl() } && order.isNotEmpty()) { Text("Save chain") }
+        }, enabled = enabled && !duplicate && name.trim().isNotEmpty() && name.trim().codePointCount(0, name.trim().length) <= 128 && name.none { it.isISOControl() } && order.isNotEmpty()) { Text("Save chain") }
         TextButton(onClick = close, enabled = enabled) { Text("Cancel") }
     }
 }
@@ -670,13 +681,15 @@ private fun FailoverEvents(status: JSONObject) {
 private fun NetworkSettings(status: JSONObject, enabled: Boolean, submit: (JSONObject) -> Unit) {
     val saved = status.optJSONObject("settings")
     val lan = saved?.optJSONObject("lan")
-    val config = saved?.toString()
+    val config = lan?.toString()
     
     var iface by remember(config) { mutableStateOf(lan?.optString("interface").orEmpty()) }
     var source by remember(config) { mutableStateOf(lan?.optString("source").orEmpty()) }
     var destination by remember(config) { mutableStateOf(lan?.optString("destination").orEmpty()) }
-    var autostart by remember(config) { mutableStateOf(saved?.optBoolean("autostart") == true) }
-    var lowLatency by remember(config) { mutableStateOf(saved?.optBoolean("low_latency", true) ?: true) }
+    val autostart = saved?.optBoolean("autostart") == true
+    val lowLatency = saved?.optBoolean("low_latency", true) ?: true
+    val dirty = iface.trim() != lan?.optString("interface").orEmpty() || source.trim() != lan?.optString("source").orEmpty() || destination.trim() != lan?.optString("destination").orEmpty()
+    fun saveSwitch(auto: Boolean, low: Boolean) { submit(JSONObject().put("schema", 1).put("autostart", auto).put("low_latency", low).put("lan", lan ?: JSONObject())) }
     Text("LAN settings", style = MaterialTheme.typography.headlineSmall)
     run {
         OutlinedTextField(iface, { iface = it }, label = { Text("LAN interface (blank for Wi-Fi)") },
@@ -686,11 +699,11 @@ private fun NetworkSettings(status: JSONObject, enabled: Boolean, submit: (JSONO
         OutlinedTextField(destination, { destination = it }, label = { Text("Destination IPv4 CIDR (optional)") },
             singleLine = true, enabled = enabled, modifier = Modifier.fillMaxWidth())
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Switch(checked = lowLatency, onCheckedChange = { lowLatency = it }, enabled = enabled)
+            Switch(checked = lowLatency, onCheckedChange = { saveSwitch(autostart, it) }, enabled = enabled)
             Text("Force Wi-Fi Low Latency")
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Switch(checked = autostart, onCheckedChange = { autostart = it }, enabled = enabled)
+            Switch(checked = autostart, onCheckedChange = { saveSwitch(it, lowLatency) }, enabled = enabled)
             Text("Autostart with Magisk")
         }
         Button(onClick = {
@@ -698,7 +711,7 @@ private fun NetworkSettings(status: JSONObject, enabled: Boolean, submit: (JSONO
                 "lan", JSONObject().put("interface", iface.trim()).put("source", source.trim())
                     .put("destination", destination.trim()).put("port", lan?.optInt("port", 15080) ?: 15080)
             ))
-        }, enabled = enabled) { Text("Save LAN settings") }
+        }, enabled = enabled && dirty) { Text("Save LAN settings") }
     }
 }
 

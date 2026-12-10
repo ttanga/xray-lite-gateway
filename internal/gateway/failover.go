@@ -32,12 +32,12 @@ const (
 )
 
 func validChainName(name string) bool {
-	return strings.TrimSpace(name) == name && name != "" && utf8.RuneCountInString(name) <= 64 && strings.IndexFunc(name, unicode.IsControl) < 0
+	return strings.TrimSpace(name) == name && name != "" && utf8.RuneCountInString(name) <= 128 && strings.IndexFunc(name, unicode.IsControl) < 0
 }
 
 func (p Profiles) validateChain(name string, members []string) error {
 	if !validChainName(name) {
-		return errors.New("chain name must contain 1..64 printable characters")
+		return errors.New("chain name must contain 1..128 printable characters")
 	}
 	if len(members) == 0 || len(members) > len(p.Entries) {
 		return errors.New("chain must contain one or more distinct VPN profiles")
