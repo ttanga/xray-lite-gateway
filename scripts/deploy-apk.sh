@@ -5,6 +5,6 @@ if [ "$#" != 1 ] || [ -z "$1" ]; then
     exit 2
 fi
 cd "$(dirname "$0")/.."
-apk=android/app/build/outputs/apk/debug/app-debug.apk
-test -s "$apk" || { printf '%s\n' "Run scripts/build-apk.sh first." >&2; exit 1; }
+apk=build/xray-lite-gateway.apk
+test -s "$apk" || { printf '%s\n' "Run scripts/build-apk.sh and scripts/sign-apk.sh first." >&2; exit 1; }
 adb -s "$1" install -r "$apk"

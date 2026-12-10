@@ -39,6 +39,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -48,13 +49,15 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val root = RootClient(assets)
+        val root = RootClient.forApp(applicationContext)
         setContent { MaterialTheme { GatewayScreen(root) } }
     }
 }
@@ -64,39 +67,78 @@ class MainActivity : ComponentActivity() {
 private fun GatewayScreen(root: RootClient) {
     var screen by remember { mutableStateOf(ScreenState()) }
     var busy by remember { mutableStateOf(false) }
+    var initialized by remember { mutableStateOf(false) }
+    var confirmation by remember { mutableStateOf<Action?>(null) }
     var page by remember { mutableStateOf("Home") }
     var menu by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val requests = remember { Mutex() }
 
     fun run(action: Action, data: JSONObject? = null, done: (ScreenState) -> Unit = {}) {
         if (busy) return
-        busy = true
+        val showProgress = action != Action.STATUS && (action != Action.INITIALIZE || !root.hasToken())
+        busy = showProgress
         scope.launch {
             try {
-                screen = withContext(Dispatchers.IO) { root.perform(action, data) }
-                done(screen)
-            } finally { busy = false }
+                requests.withLock {
+                    screen = withContext(Dispatchers.IO) { root.perform(action, data) }
+                    done(screen)
+                }
+            } finally { if (showProgress) busy = false }
         }
     }
-    LaunchedEffect(Unit) { run(Action.STATUS) }
-    LaunchedEffect(screen.state, lifecycle) {
-        if (screen.state == "running" && lifecycle.isAtLeast(Lifecycle.State.STARTED)) {
-            while (true) { delay(7_000); run(Action.STATUS) }
+
+    LaunchedEffect(lifecycle, page) {
+        if (!lifecycle.isAtLeast(Lifecycle.State.STARTED)) return@LaunchedEffect
+        if (!initialized) {
+            initialized = true
+            run(Action.INITIALIZE)
+            delay(7_000)
+        }
+        while (true) {
+            if (!busy) requests.withLock {
+                if (!busy && root.hasToken() && screen.state !in setOf("setup_failed", "incompatible", "repair", "no_root")) {
+                    screen = withContext(Dispatchers.IO) { root.perform(Action.STATUS) }
+                }
+            }
+            delay(7_000)
         }
     }
     val status = screen.status
-    val installed = status != null && screen.state in setOf("running", "stopped", "error")
+    val installed = status != null
     val running = screen.state == "running"
+    val desired = status?.optBoolean("desired_running") == true
     val active = status?.optString("active_profile").orEmpty()
     val actual = status?.optString("running_profile").orEmpty()
     val state = when (screen.state) {
         "running" -> "Gateway running"
         "stopped" -> "Gateway stopped"
+        "waiting_network" -> "Waiting for LAN"
+        "recovering" -> "Gateway recovering"
         "error" -> "Gateway error"
         "no_root" -> "Root unavailable"
-        "not_installed" -> "Gateway not installed"
+        "incompatible" -> "Controller update required"
+        "repair" -> "Components need repair"
+        "unauthorized", "link_required" -> "Controller authorization required"
+        "unavailable" -> "Controller API unavailable"
+        "setup_failed" -> "Component setup failed"
         else -> "Gateway state unknown"
+    }
+    confirmation?.let { action ->
+        AlertDialog(
+            onDismissRequest = { confirmation = null },
+            title = { Text(if (action == Action.UPDATE) "Update bundled components?" else "Link to controller?") },
+            text = { Text(if (action == Action.UPDATE)
+                "The update may briefly interrupt VPN connections. Profiles, settings and authorization are kept."
+            else "Confirm root access in Magisk to link this app to the existing local controller.") },
+            confirmButton = {
+                TextButton(onClick = { confirmation = null; run(action) }) {
+                    Text(if (action == Action.UPDATE) "Update" else "Link")
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmation = null }) { Text("Cancel") } },
+        )
     }
     Scaffold(
         topBar = {
@@ -123,36 +165,49 @@ private fun GatewayScreen(root: RootClient) {
         Column(Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (screen.message.isNotBlank()) Text(screen.message)
+            if (screen.message.isNotBlank()) SelectionContainer { Text(screen.message) }
+            if (!busy) when (screen.state) {
+                "setup_failed", "no_root" -> OutlinedButton(onClick = {
+                    if (screen.retryUpdate) confirmation = Action.UPDATE
+                    else run(if (root.hasToken()) Action.RECOVER else Action.RETRY_SETUP)
+                }) { Text(if (screen.retryUpdate) "Retry component update" else "Retry setup") }
+                "unavailable" -> OutlinedButton(onClick = {
+                    run(if (root.hasToken()) Action.RECOVER else Action.RETRY_SETUP)
+                }) { Text("Recover controller through Magisk") }
+                "unauthorized", "link_required" -> OutlinedButton(onClick = { confirmation = Action.LINK }) {
+                    Text("Link through Magisk")
+                }
+                "incompatible", "repair" -> OutlinedButton(onClick = { confirmation = Action.UPDATE }) {
+                    Text("Update bundled components")
+                }
+            }
             when (page) {
                 "Home" -> {
                     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Button(onClick = { run(if (running) Action.STOP else Action.START) },
+                        Button(onClick = { run(if (running || desired) Action.STOP else Action.START) },
                             enabled = installed && !busy, shape = CircleShape, modifier = Modifier.size(120.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = if (running) androidx.compose.ui.graphics.Color(0xFF237D59) else MaterialTheme.colorScheme.primary)) {
                             Text("⏻", style = MaterialTheme.typography.displayMedium)
                         }
                         Text(state, style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
-                        if (installed) Text(if (running) "Tap to stop gateway" else "Tap to start gateway")
+                        if (installed) Text(if (running || desired) "Tap to stop gateway" else "Tap to start gateway")
                     }
-                    if (screen.state == "not_installed") Button(onClick = { run(Action.INSTALL) }, enabled = !busy) { Text("Install components") }
-                    if (installed && status != null) {
+                    if (status != null) {
                         Card(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("Active VPN profile", style = MaterialTheme.typography.labelLarge)
                                 Text(active.ifBlank { "None" }, style = MaterialTheme.typography.titleLarge)
-                                Text("Server address: not reported by controller")
                                 if (actual.isNotBlank() && actual != active) Text("Running profile: $actual (restart to apply selection)")
                                 status.optJSONObject("lan")?.let { Text("LAN: ${it.optString("address")}") }
                             }
                         }
                         if (running) OutlinedButton(onClick = { run(Action.RESTART) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Restart Gateway") }
                     }
-                    OutlinedButton(onClick = { run(Action.STATUS) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Refresh") }
+                    OutlinedButton(onClick = { run(Action.STATUS) }, enabled = !busy && root.hasToken(), modifier = Modifier.fillMaxWidth()) { Text("Refresh") }
                 }
-                "Profiles" -> if (installed && status != null) Profiles(status, !busy, ::run) else Text("Install gateway components first.")
-                "Settings" -> if (installed && status != null) NetworkSettings(status, !busy) { run(Action.CONFIGURE, it) } else Text("Install gateway components first.")
+                "Profiles" -> if (status != null) Profiles(status, !busy, ::run) else Text("Connect to the local controller to continue.")
+                "Settings" -> if (status != null) NetworkSettings(status, !busy) { run(Action.CONFIGURE, it) } else Text("Connect to the local controller to continue.")
                 "Diagnostics" -> {
                     Text(state, style = MaterialTheme.typography.titleLarge)
                     status?.let {
@@ -160,7 +215,10 @@ private fun GatewayScreen(root: RootClient) {
                         for ((label, key) in listOf("IPv4 guard" to "guard_ipv4", "IPv6 guard" to "guard_ipv6", "Listener guard" to "listener_guard", "TPROXY" to "capture", "Policy routing" to "policy_routing", "Xray listeners" to "listeners")) {
                             Text("$label: " + if (it.optBoolean(key)) "Active" else "Inactive")
                         }
-                        Text("Wi-Fi Low Latency: ${it.optString("low_latency")}")
+                        val settings = it.optJSONObject("settings")
+                        Text("Wi-Fi Low Latency: ${it.optString("low_latency")} · requested: ${settings?.optBoolean("low_latency") == true}")
+                        it.optString("low_latency_error").takeIf(String::isNotBlank)?.let { detail -> Text(detail) }
+                        Text("Autostart: ${if (settings?.optBoolean("autostart") == true) "Enabled" else "Disabled"}")
                     }
                     Button(onClick = { run(Action.CHECK) }, enabled = installed && !busy) { Text("Check") }
                     OutlinedButton(onClick = { run(Action.STATUS) }, enabled = !busy) { Text("Refresh") }
@@ -173,7 +231,21 @@ private fun GatewayScreen(root: RootClient) {
                 }
                 "Check for updates" -> {
                     Text("App updates", style = MaterialTheme.typography.titleLarge)
-                    Text("GitHub release checking and installation are not implemented yet.")
+                    if (root.updateAvailable(status)) {
+                        Text("Bundled component versions differ from the installed versions.")
+                        OutlinedButton(onClick = { confirmation = Action.UPDATE }, enabled = !busy) {
+                            Text("Update bundled components")
+                        }
+                    } else if (installed) {
+                        Text("Bundled components are installed.")
+                    } else {
+                        Text("Component versions are unavailable.")
+                        if (screen.state in setOf("unavailable", "setup_failed", "incompatible", "repair")) {
+                            OutlinedButton(onClick = { confirmation = Action.UPDATE }, enabled = !busy) {
+                                Text("Update bundled components")
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -240,6 +312,7 @@ private fun NetworkSettings(status: JSONObject, enabled: Boolean, submit: (JSONO
     var iface by remember(config) { mutableStateOf(lan?.optString("interface").orEmpty()) }
     var source by remember(config) { mutableStateOf(lan?.optString("source").orEmpty()) }
     var destination by remember(config) { mutableStateOf(lan?.optString("destination").orEmpty()) }
+    var autostart by remember(config) { mutableStateOf(saved?.optBoolean("autostart") == true) }
     var lowLatency by remember(config) { mutableStateOf(saved?.optBoolean("low_latency") == true) }
     Text("LAN settings", style = MaterialTheme.typography.headlineSmall)
     run {
@@ -253,8 +326,12 @@ private fun NetworkSettings(status: JSONObject, enabled: Boolean, submit: (JSONO
             Switch(checked = lowLatency, onCheckedChange = { lowLatency = it }, enabled = enabled)
             Text("Force Wi-Fi Low Latency")
         }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Switch(checked = autostart, onCheckedChange = { autostart = it }, enabled = enabled)
+            Text("Autostart with Magisk")
+        }
         Button(onClick = {
-            submit(JSONObject().put("schema", 1).put("low_latency", lowLatency).put(
+            submit(JSONObject().put("schema", 1).put("low_latency", lowLatency).put("autostart", autostart).put(
                 "lan", JSONObject().put("interface", iface.trim()).put("source", source.trim())
                     .put("destination", destination.trim()).put("port", lan?.optInt("port", 15080) ?: 15080)
             ))

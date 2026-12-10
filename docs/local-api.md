@@ -1,0 +1,27 @@
+# Локальный API и CLI
+
+Android UI обращается к `http://127.0.0.1:18739/v1/`. Это IPv4 loopback. Порт TPROXY по умолчанию остаётся 15080, а 18739 зарезервирован для API.
+
+## Авторизация
+
+Controller генерирует 32 случайных байта через Go `crypto/rand` при первом запуске и хранит их в `api-token.json` 0600. При первичной установке или явном связывании Magisk возвращает токен через приватный pipe процесса; UI сохраняет его в каталоге Android `noBackupFilesDir`. При обычных обновлениях используются те же файлы. Токен не входит в аргументы запуска, логи, диагностику или резервную копию Android.
+
+APK сначала открывает соединение и запрашивает `GET /v1/identity` со свежим 32-байтным nonce в hex в заголовке `X-XLG-Nonce`. Bearer для этого запроса — hex HMAC-SHA256 от `client:<nonce>` с исходным 32-байтным ключом. Ответ содержит `proof` — hex HMAC-SHA256 от `server:<nonce>`. Только после проверки ответа APK отправляет основной Bearer и данные на том же TCP-соединении. Это защищает их от приложения, занявшего порт при отсутствующем Controller. Остальные операции используют заголовок `Authorization: Bearer <token>`, с постоянным по времени сравнением. CORS отключён. Размер JSON ограничен 128 КиБ, время чтения заголовков — 3 секундами. При потере данных приложения выполните **Link through Magisk**.
+
+## Операции HTTP v1
+
+| Метод | Путь | Тело |
+| --- | --- | --- |
+| GET | `/v1/status`, `/v1/version`, `/v1/profiles`, `/v1/settings` | Снимок состояния со схемой CLI 1 |
+| POST | `/v1/start`, `/v1/stop`, `/v1/restart`, `/v1/check` | Пустое |
+| POST | `/v1/import` | JSON `{"name":"home","link":"<VLESS URL>"}` |
+| POST | `/v1/select` | JSON `{"name":"home"}` |
+| POST | `/v1/settings` | Объект `settings` из ответа статуса с изменёнными полями. `autostart` управляет Magisk |
+
+Результат команды возвращается с HTTP 200, `ok` и `message`. HTTP 401 означает ошибку авторизации, 404 — неизвестный путь, 405 — неверный метод, 413 — превышение лимита, 503 — Controller занят или завершает работу. `desired_running`, `controller`, `api_listening`, `xray_pid`, `waiting_network`, `recovering` и `last_error` различают намерение, текущую готовность и восстановление. `gateway_version`, `xray_version` и `api_version` показывают установленные версии. Профиль, который сейчас использует Xray, указан в `running_profile`.
+
+## Root CLI
+
+`/data/adb/xray-lite/product/bin/xray-lite <command> --json` принимает `version`, `status`, `preflight`, `start`, `stop`, `restart`, `check`, `cleanup`, `configure`, `import`, `select`, `shutdown` и `crash-xray`. `configure`, `import` и `select` принимают тот же JSON по stdin. CLI сохраняет приватный Unix socket и схему 1. `version` можно вызвать без запуска daemon. `status` и большинство других CLI-команд запускают отсутствующий Controller, если исполняемый файл доступен и обслуживание завершено. После аварии сначала фиксируйте процессы, firewall и трафик напрямую через ADB. `shutdown` при уже отсутствующем daemon ставит паузу на текущую загрузку без запуска Controller.
+
+ADB или SSH предоставляют доступ к CLI. Для ручной диагностики допустим временный `adb forward` до 18739. Авторизация сохраняется, а HTTP `Host` должен соответствовать `127.0.0.1:18739` или `localhost:18739`. APK и CLI сами не создают forward. [Команды HIL](hil.md)
