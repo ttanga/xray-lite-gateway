@@ -263,6 +263,13 @@ func (c *controller) execute(req request) (status, bool) {
 		return s, false
 	case "configure":
 		err = c.configure(req.Data)
+	case "profile":
+		var input struct { Name string `json:"name"` }
+		if err = decode(req.Data, &input); err == nil {
+			var profiles Profiles
+			profiles, err = c.profiles()
+			if err == nil { if p, ok := profiles.Entries[input.Name]; ok { s := c.report(); s.EditLink = p.shareLink(input.Name); return s, false } else { err = errors.New("VPN profile does not exist") } }
+		}
 	case "import", "select", "delete":
 		err = c.updateProfiles(req.Action, req.Data)
 	case "chains":

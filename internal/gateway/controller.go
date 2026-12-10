@@ -40,6 +40,7 @@ type status struct {
 	RunningProfile   string              `json:"running_profile"`
 	ProfileHealth map[string]string `json:"profile_health"`
 	ProfileServers map[string]string `json:"profile_servers"`
+	EditLink string `json:"edit_link,omitempty"`
 	ProfileChecked map[string]time.Time `json:"profile_checked"`
 	ProfileLatencyMS map[string]int64 `json:"profile_latency_ms"`
 	Traffic map[string]trafficSample `json:"traffic"`
@@ -636,6 +637,8 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 		Name  string `json:"name"`
 		Link  string `json:"link,omitempty"`
 		Chain bool   `json:"chain,omitempty"`
+		OriginalName string `json:"original_name,omitempty"`
+		Restart bool `json:"restart,omitempty"`
 	}
 	if err := decode(data, &req); err != nil {
 		return err
@@ -665,6 +668,28 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 		return c.saveProfiles(profiles)
 	}
 	if action == "import" {
+		if req.OriginalName != "" {
+			old, exists := profiles.Entries[req.OriginalName]
+			if !exists || req.Chain { return errors.New("VPN profile does not exist") }
+			if req.Name != req.OriginalName { if _, exists := profiles.Entries[req.Name]; exists { return errors.New("profile name already exists") } }
+			loaded := c.desired && (c.runningProfile == req.OriginalName || (c.chain != nil && slices.Contains(c.chain.names, req.OriginalName)) || (profiles.ActiveChain == "" && profiles.Active == req.OriginalName) || slices.Contains(profiles.Chains[profiles.ActiveChain], req.OriginalName))
+			if loaded && !req.Restart { return errors.New("Gateway restart confirmation required") }
+			p := old
+			if req.Link != old.shareLink(req.OriginalName) {
+				p, err = importVLESS(req.Link)
+				if err != nil { return err }
+				if err := private(c.xray, 0700); err != nil { return errors.New("missing or unsafe ARM64 Xray executable") }
+				if err := testXray(c.xray, renderXray(p, defaults().LAN.Port)); err != nil { return err }
+				p.OriginalLink = req.Link
+			}
+			delete(profiles.Entries, req.OriginalName)
+			profiles.Entries[req.Name] = p
+			if profiles.Active == req.OriginalName { profiles.Active = req.Name }
+			for _, members := range profiles.Chains { for i, name := range members { if name == req.OriginalName { members[i] = req.Name } } }
+			if err := c.saveProfiles(profiles); err != nil { return err }
+			if loaded { c.restartPending = true; return c.attemptStart(time.Now()) }
+			return nil
+		}
 		if req.Chain {
 			return errors.New("import requires a VPN profile")
 		}
@@ -681,6 +706,7 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 		if err := testXray(c.xray, renderXray(p, defaults().LAN.Port)); err != nil {
 			return err
 		}
+		p.OriginalLink = req.Link
 		profiles.Entries[req.Name] = p
 		if profiles.ActiveChain == "" {
 			profiles.Active = req.Name
