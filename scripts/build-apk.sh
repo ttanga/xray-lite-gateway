@@ -4,8 +4,12 @@ cd "$(dirname "$0")/.."
 archive=${XRAY_ARCHIVE:-build/Xray-android-arm64-v8a.zip}
 sha=${XRAY_SHA256:-edcefc25b9b3195b11e18624c8269a969d6aabc39c6298a9a5ab29de15d46f3b}
 if [ ! -f "$archive" ]; then
-    printf '%s\n' "Set XRAY_ARCHIVE to the official Android ARM64 Xray ZIP (default: $archive)." >&2
-    exit 1
+    mkdir -p "$(dirname "$archive")"
+    echo "Downloading Xray v26.11.9..."
+    curl -fL --retry 3 \
+        https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-android-arm64-v8a.zip \
+        -o "$archive.tmp"
+    mv "$archive.tmp" "$archive"
 fi
 if command -v sha256sum >/dev/null 2>&1; then
     actual=$(sha256sum < "$archive")
@@ -27,6 +31,11 @@ cp build/xray-lite build/apk-input/xray-lite
 COPYFILE_DISABLE=1 tar --format=ustar -cf build/apk-assets/components.tar -C build/apk-input xray-lite xray
 unzip -p "$archive" LICENSE > build/apk-assets/xray-LICENSE
 cp packaging/install.sh build/apk-assets/install.sh
+if [ -z "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" ] &&
+   [ -d "$HOME/Library/Android/sdk" ]; then
+    export ANDROID_HOME="$HOME/Library/Android/sdk"
+fi
+
 if [ -z "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" ]; then
     printf '%s\n' "Set ANDROID_HOME to the Android SDK directory (platform 36 and build-tools 36.0.0)." >&2
     exit 1
