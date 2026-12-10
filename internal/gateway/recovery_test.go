@@ -86,6 +86,89 @@ func TestNetworkRecoveryPlanChanges(t *testing.T) {
 	}
 }
 
+func TestStoppedBootRestoresAndRepairsGuardsUntilCleanup(t *testing.T) {
+	c := controller{home: t.TempDir(), run: t.TempDir(), boot: "new", guardPending: true}
+	if err := writePrivate(filepath.Join(c.run, "lan.json"), savedPlan{schema, "old", samplePlan()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivate(filepath.Join(c.home, "intent.json"), false); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	c.desired, err = desiredAt(c.home)
+	if err != nil || c.desired {
+		t.Fatalf("could not load Desired Stop: %v", err)
+	}
+	runCommand, readSysctl := runAndroidCommand, readForwarding
+	t.Cleanup(func() {
+		runAndroidCommand, readForwarding = runCommand, readSysctl
+	})
+	readForwarding = func(string) ([]byte, error) { return []byte("0\n"), nil }
+	lanReady := false
+	installed := map[string]bool{}
+	const hook = "-i wlan0 -j XLG2_FORWARD"
+	runAndroidCommand = func(input, tool string, args ...string) (string, error) {
+		switch tool + " " + strings.Join(args, " ") {
+		case "ip -4 route show table all":
+			if lanReady {
+				return "default via 192.0.2.1 dev wlan0", nil
+			}
+		case "ip -o link show dev wlan0":
+			return "3: wlan0: <UP,LOWER_UP>", nil
+		case "ip -4 -o addr show":
+			return "3: wlan0 inet 192.0.2.3/24", nil
+		case "iptables -w 5 -t filter -S", "ip6tables -w 5 -t filter -S":
+			if installed[tool] {
+				return "-N XLG2_FORWARD\n-A FORWARD " + hook + "\n-A XLG2_FORWARD -j DROP\n", nil
+			}
+		case "iptables-restore --noflush --wait=5", "ip6tables-restore --noflush --wait=5":
+			if !strings.HasPrefix(input, "*filter\n") || strings.Contains(input, "OUTPUT") {
+				t.Fatalf("unexpected firewall write: %s", input)
+			}
+			installed[strings.TrimSuffix(tool, "-restore")] = strings.Contains(input, "-I FORWARD 1 "+hook)
+		default:
+			if tool == "ip" && len(args) >= 3 && args[1] == "route" && args[2] == "get" {
+				return args[3] + " dev wlan0", nil
+			}
+			if tool == "ip" && strings.Contains(strings.Join(args, " "), " add ") {
+				t.Fatalf("stopped recovery added a route or policy rule: %v", args)
+			}
+		}
+		return "", nil
+	}
+
+	c.maintainStoppedGuards(status{})
+	s := c.report()
+	if !s.WaitingNetwork || s.LAN != nil {
+		t.Fatalf("stopped boot with no LAN should wait: %+v", s)
+	}
+	lanReady = true
+	now := time.Now()
+	c.maintain(now, true, s)
+	assertGuardedStop := func(s status) {
+		t.Helper()
+		if s.State != "stopped" || s.Desired || s.PID != 0 || s.WaitingNetwork ||
+			!s.GuardIPv4 || !s.GuardIPv6 || s.Capture || s.ListenerGuard || s.PolicyRouting {
+			t.Fatalf("expected guarded Stop: %+v", s)
+		}
+	}
+	assertGuardedStop(c.report())
+	s, _ = c.execute(request{Schema: schema, Action: "stop"})
+	if !s.OK {
+		t.Fatalf("Stop failed: %+v", s)
+	}
+	assertGuardedStop(s)
+	delete(installed, "iptables")
+	delete(installed, "ip6tables")
+	c.maintain(now.Add(monitorInterval), true, c.report())
+	assertGuardedStop(c.report())
+	s, _ = c.execute(request{Schema: schema, Action: "cleanup"})
+	if !s.OK || s.LAN != nil || c.maintain(now.Add(2*monitorInterval), true, s) ||
+		installed["iptables"] || installed["ip6tables"] {
+		t.Fatalf("Cleanup did not leave the guards removed: %+v", s)
+	}
+}
+
 func TestRecoveryPreservesGuardsAndRewritesOwnedCapturePlan(t *testing.T) {
 	c := controller{home: t.TempDir(), run: t.TempDir(), boot: "test"}
 	old := samplePlan()

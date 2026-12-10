@@ -25,7 +25,7 @@ class Context:
         ctx.owned = False
         ctx.hop = ctx.iface = ""
         ctx.default = None
-        ctx.original_autostart = None
+        ctx.original_intent = None
 
     def default_route(ctx):
         out = run("route", "-n", "get", "-inet", "default").stdout
@@ -44,28 +44,59 @@ class Context:
         require(sp.run(["sudo", "-v"]).returncode == 0, "INVALID: sudo")
         require(run(*ctx.adb, "get-state").stdout.strip() == "device", "INVALID: ADB")
         s = ctx.xl("status")
-        require(s.get("state") == "running" and s.get("desired_running"), "INVALID: start Gateway first")
-        ctx.original_autostart = s["settings"]["autostart"]
+        require(not s["desired_running"] or s["state"] == "running", "INVALID: Gateway with Desired Start is not ready")
         ctx.settings = s["settings"]
         ctx.version = s["gateway_version"]
-        ctx.hop = str(ipaddress.IPv4Address(s["lan"]["address"]))
         ctx.default = ctx.default_route()
-        ctx.iface = ctx.route().get("interface", "")
-        require(bool(ctx.iface), "INVALID: no interface")
-        ctx.validate_source()
+        ctx.original_intent = s["desired_running"], s["settings"]["autostart"]
         ctx.configure_autostart(False)
-        print("Controller", ctx.version, "Pixel", ctx.hop, "Host", ctx.local, "Default", ctx.default, flush=True)
+
+    def prepare_test_route(ctx):
+        if not ctx.hop:
+            s = ctx.xl("status")
+            if not s["desired_running"]:
+                ctx.xl("start")
+                s = ctx.ready()
+            ctx.refresh_route(s)
+            print("Controller", ctx.version, "Pixel", ctx.hop, "Host", ctx.local, "Default", ctx.default, flush=True)
+        else:
+            ctx.prepare()
 
     def close(ctx):
         try:
-            ctx.restore_autostart()
+            ctx.restore_intent()
         finally:
             ctx.close_routes()
 
-    def restore_autostart(ctx):
-        if ctx.original_autostart is not None:
-            ctx.configure_autostart(ctx.original_autostart)
-            print("RESTORED Autostart:", ctx.original_autostart, flush=True)
+    def restore_intent(ctx):
+        if ctx.original_intent is None:
+            return
+        desired, autostart = ctx.original_intent
+        run(*ctx.adb, "wait-for-device", timeout=60)
+        require(run(*ctx.adb, "get-state").stdout.strip() == "device", "RESTORE: ADB device unavailable")
+        def android_ready():
+            r = run(*ctx.adb, "shell", "getprop", "sys.boot_completed", check=False)
+            return r.returncode == 0 and r.stdout.strip() == "1"
+        ctx.wait_for(android_ready, 90, "Android boot before restoring settings")
+        try:
+            s = ctx.xl("status")
+            if desired:
+                if not s["desired_running"] or s["state"] != "running":
+                    ctx.xl("start")
+                    ctx.ready()
+            elif s["desired_running"] or any(s[k] for k in ("xray_pid", "capture", "policy_routing", "listener_guard")):
+                ctx.xl("stop")
+        finally:
+            ctx.configure_autostart(autostart)
+        s = ctx.xl("status")
+        require(s["desired_running"] == desired and s["settings"]["autostart"] == autostart,
+                "RESTORE: Desired/Autostart readback mismatch")
+        if desired:
+            require(s["state"] == "running", "RESTORE: Gateway did not resume")
+        else:
+            require(not any(s[k] for k in ("xray_pid", "capture", "policy_routing", "listener_guard")),
+                    "RESTORE: Gateway did not stop")
+        print(f"RESTORED desired_running={desired} autostart={autostart}", flush=True)
 
     def close_routes(ctx):
         if ctx.owned:
@@ -175,9 +206,15 @@ class Context:
         ctx.xl("configure", json.dumps(settings))
         require(ctx.xl("status")["settings"]["autostart"] == enabled, "FAIL: autostart setting")
 
-    def refresh_route(ctx):
-        new = str(ipaddress.IPv4Address(ctx.xl("status")["lan"]["address"]))
-        if new != ctx.hop:
+    def refresh_route(ctx, status=None):
+        if status is None:
+            status = ctx.xl("status")
+        new = str(ipaddress.IPv4Address(status["lan"]["address"]))
+        if not ctx.hop:
+            ctx.hop = new
+            ctx.iface = ctx.route().get("interface", "")
+            require(bool(ctx.iface), "INVALID: no interface")
+        elif new != ctx.hop:
             require(ctx.owned, "INVALID: Pixel IP changed; existing route is not owned by runner")
             ctx.verify()
             run("sudo", "-n", "route", "-n", "delete", "-inet", "-host", ctx.target, ctx.hop)

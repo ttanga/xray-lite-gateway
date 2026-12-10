@@ -98,9 +98,7 @@ func serve(autonomous bool) error {
 		return err
 	}
 	c.desired, err = desiredAt(c.home)
-	if err != nil {
-		c.failure = err.Error()
-	}
+	c.intentError = errorText(err)
 	paused, err := c.paused()
 	if err != nil {
 		return err
@@ -152,11 +150,15 @@ func serve(autonomous bool) error {
 
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	c.guardPending = true
 	controllerLoop(c, queue, tick.C, bindAPI)
 	return nil
 }
 
 func controllerLoop(c *controller, queue <-chan operation, ticks <-chan time.Time, bindAPI func()) {
+	if !c.desired && c.guardPending {
+		c.maintainStoppedGuards(status{})
+	}
 	snapshot := c.report()
 	nextSample := time.Now().Add(monitorInterval)
 	for {
@@ -189,9 +191,9 @@ func controllerLoop(c *controller, queue <-chan operation, ticks <-chan time.Tim
 				snapshot = c.report()
 				nextSample = now.Add(monitorInterval)
 			}
-			lastRetry := c.retryAt
+			lastRetry, lastFailure := c.retryAt, c.failure
 			changed := c.maintain(now, sample, snapshot)
-			if changed || lastRetry != c.retryAt || snapshot.PID != c.pid() || snapshot.LastError != c.failure {
+			if changed || lastRetry != c.retryAt || lastFailure != c.failure || snapshot.PID != c.pid() {
 				snapshot = c.report()
 			}
 		}

@@ -3,7 +3,7 @@ import time
 
 NAME = "shutdown"
 GROUPS = ["lifecycle"]
-ORDER = 10
+ORDER = 11
 DISRUPTIVE = False
 NEEDS_ROUTE = True
 

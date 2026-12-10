@@ -20,6 +20,7 @@ const (
 )
 
 var runAndroidCommand = androidOutput
+var readForwarding = os.ReadFile
 
 func system(input, tool string, args ...string) (string, error) {
 	out, err := runAndroidCommand(input, tool, args...)
@@ -174,7 +175,7 @@ func after(words []string, key string) string {
 
 func (p plan) checkForwarding() error {
 	for _, name := range []string{"ip_forward", "conf/" + p.Interface + "/forwarding"} {
-		value, err := os.ReadFile("/proc/sys/net/ipv4/" + name)
+		value, err := readForwarding("/proc/sys/net/ipv4/" + name)
 		if err != nil || strings.TrimSpace(string(value)) != "0" {
 			return fmt.Errorf("LAN mode requires IPv4 forwarding off globally and on %s", p.Interface)
 		}

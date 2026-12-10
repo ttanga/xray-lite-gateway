@@ -4,9 +4,13 @@ import argparse
 import importlib
 import json
 from pathlib import Path
+import signal
 import sys
 import time
 from hil.context import Context
+
+def interrupt(signum, _frame):
+    raise KeyboardInterrupt(signal.Signals(signum).name)
 
 def main():
     tests = {}
@@ -54,6 +58,7 @@ def main():
     if only and any(t.DISRUPTIVE for t in selected) and not a.disruptive:
         p.error("--disruptive required")
     ctx = Context(a)
+    signal.signal(signal.SIGTERM, interrupt)
     stage = "environment"
     failed = False
     passed = skipped = 0
@@ -68,7 +73,7 @@ def main():
             start = time.monotonic()
             print("START", stage, flush=True)
             if t.NEEDS_ROUTE:
-                ctx.prepare()
+                ctx.prepare_test_route()
                 if t.NAME != "baseline":
                     ctx.traffic()
             t.run_test(ctx)
@@ -80,7 +85,7 @@ def main():
     finally:
         try:
             ctx.close()
-        except Exception as e:
+        except (Exception, KeyboardInterrupt) as e:
             print("Cleanup:", e, file=sys.stderr)
             failed = True
     print(f"PASS={passed} SKIP={skipped} FAILED={int(failed)}")

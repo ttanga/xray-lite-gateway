@@ -62,9 +62,11 @@ type controller struct {
 	child                   *child
 	runningProfile, version string
 	failure                 string
+	intentError             string
 	llOwned, llUncertain    bool
 	apiListening            bool
 	desired, waitingNetwork bool
+	guardPending            bool
 	suspended               bool
 	retryAt, startedAt      time.Time
 	backoff                 time.Duration
@@ -347,6 +349,9 @@ func (c *controller) stop(clean bool) error {
 	c.child, c.runningProfile, c.failure = nil, "", ""
 	if p == nil {
 		c.lowLatencyError = errorText(c.disableLowLatency())
+		if clean {
+			c.guardPending = false
+		}
 		return nil
 	}
 	f := p.firewall()
@@ -367,7 +372,10 @@ func (c *controller) stop(clean bool) error {
 		if err := f[0].apply(true, false); err != nil {
 			return err
 		}
-		return os.Remove(filepath.Join(c.run, "lan.json"))
+		if err := os.Remove(filepath.Join(c.run, "lan.json")); err != nil {
+			return err
+		}
+		c.guardPending = false
 	}
 	return nil
 }
@@ -377,6 +385,9 @@ func (c *controller) report() status {
 	s.APIVersion, s.Controller, s.APIListening = apiVersion, "running", c.apiListening
 	s.Desired, s.WaitingNetwork = c.desired, c.waitingNetwork
 	s.Recovering, s.LastError = !c.retryAt.IsZero(), c.failure
+	if s.LastError == "" {
+		s.LastError = c.intentError
+	}
 	s.LowLatencyErr = c.lowLatencyError
 	var err error
 	s.Settings, err = c.settings()
@@ -432,8 +443,8 @@ func (c *controller) report() status {
 			s.State, s.Message = "error", "local Xray or LAN protection is incomplete; read check output"
 		}
 	}
-	if c.failure != "" {
-		s.State, s.Message = "error", c.failure
+	if s.LastError != "" {
+		s.State, s.Message = "error", s.LastError
 	}
 	if s.PID != 0 && !c.child.running() {
 		s.State, s.Message, s.PID, s.RunningProfile, s.Listeners = "error", c.child.exitMessage(), 0, "", false

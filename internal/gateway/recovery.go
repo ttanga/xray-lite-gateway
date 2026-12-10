@@ -48,7 +48,11 @@ func (c *controller) setDesired(desired bool) error {
 		return errors.New("cannot persist the Gateway intent")
 	}
 	c.desired = desired
+	c.intentError = ""
 	c.clearRetry()
+	if desired {
+		c.guardPending = true
+	}
 	return nil
 }
 
@@ -143,6 +147,7 @@ func (c *controller) attemptStart(now time.Time) error {
 	if err != nil {
 		c.scheduleRetry(now, err)
 	} else {
+		c.guardPending = false
 		c.retryAt = time.Time{}
 		c.failure = ""
 		c.waitingNetwork = false
@@ -150,11 +155,41 @@ func (c *controller) attemptStart(now time.Time) error {
 	return err
 }
 
+func (c *controller) maintainStoppedGuards(previous status) bool {
+	if previous.GuardIPv4 && previous.GuardIPv6 {
+		return false
+	}
+	// Cleanup removes the ownership record and cancels pending installation.
+	if !c.guardPending && previous.LAN == nil {
+		return false
+	}
+	p, err := c.network()
+	if err == nil {
+		if p != nil {
+			err = guards(*p)
+		} else if c.guardPending {
+			var s Settings
+			if s, err = c.settings(); err == nil {
+				_, err = c.reconcileLAN(s)
+			}
+		}
+	}
+	c.failure = errorText(err)
+	if err == nil {
+		c.guardPending = false
+		c.waitingNetwork = false
+	}
+	return true
+}
+
 // maintain runs on the same OS thread as CLI and HTTP commands. It never uses
 // remote VPN availability as a signal to restart Xray.
 func (c *controller) maintain(now time.Time, sample bool, previous status) bool {
-	if !c.desired || c.suspended {
+	if c.suspended {
 		return false
+	}
+	if !c.desired {
+		return sample && c.maintainStoppedGuards(previous)
 	}
 	if c.pid() != 0 && now.Sub(c.startedAt) >= time.Minute && c.retryAt.IsZero() {
 		c.backoff = 0
