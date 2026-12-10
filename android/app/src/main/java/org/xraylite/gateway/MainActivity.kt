@@ -40,6 +40,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -254,53 +256,118 @@ private fun GatewayScreen(root: RootClient) {
 
 @Composable
 private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSONObject?, (ScreenState) -> Unit) -> Unit) {
-    var name by remember { mutableStateOf("") }
+    var addMenu by remember { mutableStateOf(false) }
+    var profileMenu by remember { mutableStateOf<String?>(null) }
+    var editing by remember { mutableStateOf(false) }
     var link by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
+    val context = LocalContext.current
     val active = status.optString("active_profile")
     val running = status.optString("running_profile")
-    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
-        val value = result.contents?.trim()
-        if (value != null) {
-            if (value.startsWith("vless://") && value.length <= 8192) {
-                link = value
-                error = ""
-                if (name.isBlank()) name = Uri.parse(value).fragment.orEmpty().replace(Regex("[^A-Za-z0-9_-]"), "-").take(64)
-            } else error = "QR code must contain a VLESS URL."
-        }
-    }
-    Text("VPN profiles", style = MaterialTheme.typography.headlineSmall)
     val profiles = status.optJSONArray("profiles")
-    for (index in 0 until (profiles?.length() ?: 0)) {
-        val profile = profiles!!.getString(index)
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(14.dp)) {
-                Text(profile, style = MaterialTheme.typography.titleMedium)
-                if (profile == active) Text("Selected")
-                if (profile == running) Text("Running")
-                if (profile != active) OutlinedButton(onClick = {
-                    submit(Action.SELECT, JSONObject().put("name", profile)) {}
-                }, enabled = enabled) { Text("Select") }
+    val names = (0 until (profiles?.length() ?: 0)).map { profiles!!.getString(it) }
+    fun valid(value: String): Boolean = value.length <= 8192 && value.startsWith("vless://") &&
+        runCatching { !Uri.parse(value).host.isNullOrBlank() }.getOrDefault(false)
+    fun profileName(value: String): String {
+        val uri = Uri.parse(value)
+        fun clean(value: String) = value.replace(Regex("[^A-Za-z0-9_-]+"), "-").trim('-').take(64)
+        val base = clean(uri.fragment.orEmpty()).ifBlank { clean(uri.host.orEmpty()) }.ifBlank { "vless" }
+        var candidate = base
+        var index = 2
+        while (candidate in names) {
+            val suffix = "-${index++}"
+            candidate = base.take(64 - suffix.length) + suffix
+        }
+        return candidate
+    }
+    fun prepare(value: String) {
+        link = value.trim()
+        error = if (valid(link)) "" else "Enter a valid VLESS URL."
+        editing = true
+    }
+    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        result.contents?.let { prepare(it) }
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("VPN profiles", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+        Box {
+            IconButton(onClick = { addMenu = true }, enabled = enabled) {
+                Text("+", style = MaterialTheme.typography.headlineMedium,
+                    modifier = Modifier.semantics { contentDescription = "Add profile" })
+            }
+            DropdownMenu(expanded = addMenu, onDismissRequest = { addMenu = false }) {
+                DropdownMenuItem(text = { Text("Scan QR code") }, onClick = {
+                    addMenu = false
+                    scanner.launch(ScanOptions()
+                        .setDesiredBarcodeFormats(ScanOptions.QR_CODE).setPrompt("Position QR code inside the frame")
+                        .setBeepEnabled(false).setOrientationLocked(true))
+                })
+                DropdownMenuItem(text = { Text("Import from clipboard") }, onClick = {
+                    addMenu = false
+                    val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    val clip = clipboard.primaryClip
+                    prepare(if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(context).toString() else "")
+                })
+                DropdownMenuItem(text = { Text("Enter manually") }, onClick = {
+                    addMenu = false; link = ""; error = ""; editing = true
+                })
             }
         }
     }
-    if (running.isNotBlank() && running != active) Text("Restart gateway to apply the selected profile.")
-    HorizontalDivider()
-    Text("Import profile", style = MaterialTheme.typography.titleLarge)
-    OutlinedButton(onClick = {
-        scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setPrompt("Scan VLESS QR code").setBeepEnabled(false).setOrientationLocked(false))
-    }, enabled = enabled, modifier = Modifier.fillMaxWidth()) { Text("Scan QR code") }
-    if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
-    OutlinedTextField(name, { name = it }, label = { Text("Profile name") }, enabled = enabled,
-        singleLine = true, modifier = Modifier.fillMaxWidth())
-    OutlinedTextField(link, { link = it }, label = { Text("VLESS URL") }, enabled = enabled,
-        singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-    Button(onClick = {
-        submit(Action.IMPORT, JSONObject().put("name", name.trim()).put("link", link.trim())) { next ->
-            if (next.status?.optBoolean("ok") == true) { name = ""; link = ""; error = "" }
+    val green = androidx.compose.ui.graphics.Color(0xFF237D59)
+    for (profile in names) {
+        val selected = profile == active
+        val isRunning = profile == running && status.optString("state") == "running"
+        OutlinedCard(Modifier.fillMaxWidth(), border = androidx.compose.foundation.BorderStroke(1.dp,
+            if (selected) green else MaterialTheme.colorScheme.outlineVariant)) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (selected) Text("✓", color = green, style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.padding(end = 10.dp))
+                    Text(profile, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    Box {
+                        IconButton(onClick = { profileMenu = profile }, enabled = enabled) { Text("⋮") }
+                        DropdownMenu(expanded = profileMenu == profile, onDismissRequest = { profileMenu = null }) {
+                            DropdownMenuItem(text = { Text("Select") }, enabled = !selected, onClick = {
+                                profileMenu = null
+                                submit(Action.SELECT, JSONObject().put("name", profile)) {}
+                            })
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (selected) Text("Selected", color = green)
+                    if (isRunning) Text("● Running", color = green)
+                    else if (profile == running) Text("Not running", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
         }
-    }, enabled = enabled && name.trim().matches(Regex("[A-Za-z0-9_-]{1,64}")) && link.trim().startsWith("vless://"),
-        modifier = Modifier.fillMaxWidth()) { Text("Import and select") }
+    }
+    if (names.isEmpty()) Text("No VPN profiles. Tap + to add one.")
+    if (running.isNotBlank() && running != active) Text("Restart gateway to apply the selected profile.")
+    if (editing) AlertDialog(
+        onDismissRequest = { if (enabled) { editing = false; link = ""; error = "" } },
+        title = { Text("Add VPN profile") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(link, { link = it; error = "" }, label = { Text("VLESS URL") },
+                    enabled = enabled, singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth())
+                if (valid(link.trim())) Text("Name: " + profileName(link.trim()))
+                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = enabled && valid(link.trim()), onClick = {
+                val value = link.trim()
+                submit(Action.IMPORT, JSONObject().put("name", profileName(value)).put("link", value)) { next ->
+                    if (next.status?.optBoolean("ok") == true) { editing = false; link = ""; error = "" }
+                    else error = next.message.ifBlank { "Import failed." }
+                }
+            }) { Text("Import and select") }
+        },
+        dismissButton = { TextButton(enabled = enabled, onClick = { editing = false; link = ""; error = "" }) { Text("Cancel") } }
+    )
 }
 
 @Composable
