@@ -45,6 +45,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -54,7 +55,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -125,10 +130,14 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
     val desired = status?.optBoolean("desired_running") == true
     val active = status?.optString("active_profile").orEmpty()
     val actual = status?.optString("running_profile").orEmpty()
+    val activeChain = status?.optString("active_chain").orEmpty()
+    val runningChain = status?.optString("running_chain").orEmpty()
+    val selectionPending = status?.optBoolean("selection_pending", actual.isNotBlank() && actual != active) == true
     val state = when (screen.state) {
         "running" -> "Gateway running"
         "stopped" -> "Gateway stopped"
         "waiting_network" -> "Waiting for LAN"
+        "waiting_vpn" -> "Waiting for an available VPN profile"
         "recovering" -> "Gateway recovering"
         "error" -> "Gateway error"
         "no_root" -> "Root unavailable"
@@ -220,13 +229,22 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                     if (status != null) {
                         Card(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Active VPN profile", style = MaterialTheme.typography.labelLarge)
-                                Text(active.ifBlank { "None" }, style = MaterialTheme.typography.titleLarge)
-                                if (actual.isNotBlank() && actual != active) Text("Running profile: $actual (restart to apply selection)")
+                                Text(if (activeChain.isBlank()) "Selected VPN profile" else "Selected VPN chain",
+                                    style = MaterialTheme.typography.labelLarge)
+                                Text(activeChain.ifBlank { active }.ifBlank { "None" }, style = MaterialTheme.typography.titleLarge)
+                                if (activeChain.isNotBlank() || runningChain.isNotBlank() || selectionPending) {
+                                    Text("Profile for new connections: ${actual.takeIf { running && it.isNotBlank() } ?: "None"}")
+                                    if (runningChain.isNotBlank() && runningChain != activeChain) {
+                                        Text("Applied chain: $runningChain")
+                                    }
+                                }
+                                if (selectionPending) Text("Restart Gateway to apply the saved selection.")
                                 status.optJSONObject("lan")?.let { Text("LAN: ${it.optString("address")}") }
                             }
                         }
-                        if (running) OutlinedButton(onClick = { run(Action.RESTART) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Restart Gateway") }
+                        if (running || (desired && selectionPending)) {
+                            OutlinedButton(onClick = { run(Action.RESTART) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Restart Gateway") }
+                        }
                     }
                     OutlinedButton(onClick = { run(Action.STATUS) }, enabled = !busy && root.hasToken(), modifier = Modifier.fillMaxWidth()) { Text("Refresh") }
                 }
@@ -252,6 +270,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                         Text("Wi-Fi Low Latency: ${it.optString("low_latency")} · requested: ${settings?.optBoolean("low_latency") == true}")
                         it.optString("low_latency_error").takeIf(String::isNotBlank)?.let { detail -> Text(detail) }
                         Text("Autostart: ${if (settings?.optBoolean("autostart") == true) "Enabled" else "Disabled"}")
+                        FailoverEvents(it)
                     }
                     Button(onClick = { run(Action.CHECK) }, enabled = installed && !busy) { Text("Check") }
                     OutlinedButton(onClick = { run(Action.STATUS) }, enabled = !busy) { Text("Refresh") }
@@ -309,11 +328,12 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
     var editing by remember { mutableStateOf(false) }
     var link by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
+    var editingChain by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val active = status.optString("active_profile")
     val running = status.optString("running_profile")
-    val profiles = status.optJSONArray("profiles")
-    val names = (0 until (profiles?.length() ?: 0)).map { profiles!!.getString(it) }
+    val names = status.optJSONArray("profiles").strings()
+    val chains = status.optJSONObject("chains")
     fun valid(value: String): Boolean = value.length <= 8192 && value.startsWith("vless://") &&
         runCatching { !Uri.parse(value).host.isNullOrBlank() }.getOrDefault(false)
     fun profileName(value: String): String {
@@ -350,6 +370,11 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
     }
     androidx.activity.compose.BackHandler(enabled = editing && enabled) {
         editing = false; link = ""; error = ""
+    }
+    editingChain?.let { chain ->
+        ChainEditor(chain, chains?.optJSONArray(chain).strings(), chains?.keys()?.asSequence()?.toSet().orEmpty(),
+            names, enabled, { editingChain = null }, submit)
+        return
     }
     if (editing) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -420,7 +445,120 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
         }
     }
     if (names.isEmpty()) Text("No VPN profiles. Tap + to add one.")
-    if (running.isNotBlank() && running != active) Text("Restart gateway to apply the selected profile.")
+    if (chains != null) {
+        val activeChain = status.optString("active_chain")
+        val chainNames = chains.keys().asSequence().sorted().toList()
+        HorizontalDivider()
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("VPN chains", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+            TextButton(onClick = { editingChain = "" }, enabled = enabled && names.isNotEmpty() && chainNames.size < 32) {
+                Text("Add chain")
+            }
+        }
+        for (chain in chainNames) {
+            OutlinedCard(Modifier.fillMaxWidth(), border = androidx.compose.foundation.BorderStroke(1.dp,
+                if (chain == activeChain) green else MaterialTheme.colorScheme.outlineVariant)) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(chain, style = MaterialTheme.typography.titleMedium)
+                    Text(chains.optJSONArray(chain).strings().joinToString(" → "))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (chain == activeChain) Text("Selected", color = green, modifier = Modifier.weight(1f))
+                        else TextButton(onClick = {
+                            submit(Action.SELECT, JSONObject().put("name", chain).put("chain", true)) {}
+                        }, enabled = enabled) { Text("Select") }
+                        TextButton(onClick = { editingChain = chain }, enabled = enabled) { Text("Edit order") }
+                    }
+                }
+            }
+        }
+    }
+    if (status.optBoolean("selection_pending", running.isNotBlank() && running != active)) {
+        Text("Restart Gateway on Home to apply the saved selection.")
+    }
+}
+
+private fun JSONArray?.strings(): List<String> = if (this == null) emptyList() else
+    (0 until length()).map { getString(it) }
+
+@Composable
+private fun ChainEditor(
+    originalName: String,
+    originalOrder: List<String>,
+    existingNames: Set<String>,
+    profiles: List<String>,
+    enabled: Boolean,
+    close: () -> Unit,
+    submit: (Action, JSONObject?, (ScreenState) -> Unit) -> Unit,
+) {
+    var name by remember { mutableStateOf(originalName) }
+    var order by remember { mutableStateOf(originalOrder) }
+    var adding by remember { mutableStateOf(false) }
+    val available = profiles.filterNot { it in order }
+    val duplicate = name != originalName && name in existingNames
+    androidx.activity.compose.BackHandler(enabled = enabled, onBack = close)
+    Text(if (originalName.isBlank()) "Add VPN chain" else "Edit VPN chain",
+        style = MaterialTheme.typography.headlineSmall)
+    OutlinedTextField(name, { name = it }, label = { Text("Chain name") },
+        supportingText = { Text(if (duplicate) "This chain name already exists." else "Use letters A–Z, digits, dashes or underscores.") },
+        enabled = enabled && originalName.isBlank(), isError = duplicate, singleLine = true, modifier = Modifier.fillMaxWidth())
+    Text("First profile has the highest priority.")
+    for ((index, profile) in order.withIndex()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(profile, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            for ((label, offset) in listOf("Move up" to -1, "Move down" to 1)) {
+                val target = index + offset
+                IconButton(onClick = {
+                    order = order.toMutableList().apply { add(target, removeAt(index)) }
+                }, enabled = enabled && target in order.indices,
+                    modifier = Modifier.semantics { contentDescription = "$label: $profile" }) {
+                    Text(if (offset < 0) "↑" else "↓")
+                }
+            }
+            IconButton(onClick = { order = order - profile }, enabled = enabled,
+                modifier = Modifier.semantics { contentDescription = "Remove $profile from chain" }) { Text("×") }
+        }
+    }
+    Box {
+        OutlinedButton(onClick = { adding = true }, enabled = enabled && available.isNotEmpty()) { Text("Add profile") }
+        DropdownMenu(expanded = adding, onDismissRequest = { adding = false }) {
+            for (profile in available) {
+                DropdownMenuItem(text = { Text(profile) }, onClick = { order = order + profile; adding = false })
+            }
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Button(onClick = {
+            submit(Action.SAVE_CHAIN, JSONObject().put("name", name).put("profiles", JSONArray(order))) { next ->
+                if (next.status?.optBoolean("ok") == true) close()
+            }
+        }, enabled = enabled && !duplicate && Regex("[A-Za-z0-9_-]{1,64}").matches(name) && order.isNotEmpty()) { Text("Save chain") }
+        TextButton(onClick = close, enabled = enabled) { Text("Cancel") }
+    }
+}
+
+@Composable
+private fun FailoverEvents(status: JSONObject) {
+    val events = status.optJSONArray("failover_events") ?: return
+    if (events.length() == 0) return
+    HorizontalDivider()
+    Text("VPN chain events", style = MaterialTheme.typography.titleMedium)
+    val clock = DateTimeFormatter.ofPattern("dd MMM HH:mm:ss").withZone(ZoneId.systemDefault())
+    for (index in events.length() - 1 downTo 0) {
+        val event = events.getJSONObject(index)
+        val profile = event.optString("profile")
+        val reason = when (event.optString("reason")) {
+            "started" -> "Started on $profile"
+            "profile_failed" -> "$profile failed consecutive checks"
+            "failover" -> "Switched to $profile"
+            "failback" -> "Returned to $profile"
+            "exhausted" -> "All profiles unavailable"
+            "restored" -> "VPN restored on $profile"
+            else -> event.optString("reason")
+        }
+        val time = event.optString("time")
+        val localTime = runCatching { clock.format(Instant.parse(time)) }.getOrDefault(time)
+        Text("$localTime · ${event.optString("chain")} · $reason")
+    }
 }
 
 @Composable

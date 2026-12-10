@@ -1,13 +1,13 @@
 package gateway
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -23,37 +23,43 @@ var errReservedPort = errors.New("listener port is reserved for the local API")
 var regexpVersion = regexp.MustCompile(`^[0-9]+(\.[0-9]+){1,3}([-+][A-Za-z0-9.-]+)?$`)
 
 type status struct {
-	Desired        bool     `json:"desired_running"`
-	Recovering     bool     `json:"recovering"`
-	WaitingNetwork bool     `json:"waiting_network"`
-	LastError      string   `json:"last_error,omitempty"`
-	LowLatencyErr  string   `json:"low_latency_error,omitempty"`
-	APIVersion     int      `json:"api_version,omitempty"`
-	Controller     string   `json:"controller,omitempty"`
-	APIListening   bool     `json:"api_listening"`
-	Schema         int      `json:"schema"`
-	OK             bool     `json:"ok"`
-	State          string   `json:"state"`
-	GatewayVersion string   `json:"gateway_version"`
-	XrayVersion    string   `json:"xray_version"`
-	ActiveProfile  string   `json:"active_profile"`
-	RunningProfile string   `json:"running_profile"`
-	Profiles       []string `json:"profiles"`
-	PID            int      `json:"xray_pid"`
-	Settings       Settings `json:"settings"`
-	LAN            *plan    `json:"lan,omitempty"`
-	GuardIPv4      bool     `json:"guard_ipv4"`
-	GuardIPv6      bool     `json:"guard_ipv6"`
-	ListenerGuard  bool     `json:"listener_guard"`
-	Capture        bool     `json:"capture"`
-	PolicyRouting  bool     `json:"policy_routing"`
-	Listeners      bool     `json:"listeners"`
-	LowLatency     string   `json:"low_latency"`
-	Message        string   `json:"message"`
+	Desired          bool                `json:"desired_running"`
+	Recovering       bool                `json:"recovering"`
+	WaitingNetwork   bool                `json:"waiting_network"`
+	LastError        string              `json:"last_error,omitempty"`
+	LowLatencyErr    string              `json:"low_latency_error,omitempty"`
+	APIVersion       int                 `json:"api_version,omitempty"`
+	Controller       string              `json:"controller,omitempty"`
+	APIListening     bool                `json:"api_listening"`
+	Schema           int                 `json:"schema"`
+	OK               bool                `json:"ok"`
+	State            string              `json:"state"`
+	GatewayVersion   string              `json:"gateway_version"`
+	XrayVersion      string              `json:"xray_version"`
+	ActiveProfile    string              `json:"active_profile"`
+	RunningProfile   string              `json:"running_profile"`
+	Profiles         []string            `json:"profiles"`
+	ActiveChain      string              `json:"active_chain"`
+	RunningChain     string              `json:"running_chain"`
+	Chains           map[string][]string `json:"chains"`
+	SelectionPending bool                `json:"selection_pending"`
+	FailoverEvents   []failoverEvent     `json:"failover_events"`
+	PID              int                 `json:"xray_pid"`
+	Settings         Settings            `json:"settings"`
+	LAN              *plan               `json:"lan,omitempty"`
+	GuardIPv4        bool                `json:"guard_ipv4"`
+	GuardIPv6        bool                `json:"guard_ipv6"`
+	ListenerGuard    bool                `json:"listener_guard"`
+	Capture          bool                `json:"capture"`
+	PolicyRouting    bool                `json:"policy_routing"`
+	Listeners        bool                `json:"listeners"`
+	LowLatency       string              `json:"low_latency"`
+	Message          string              `json:"message"`
 }
 
 func baseStatus(state string) status {
 	return status{Schema: schema, OK: true, State: state, GatewayVersion: Version, Profiles: []string{},
+		Chains: map[string][]string{}, FailoverEvents: []failoverEvent{},
 		Settings: defaults(), LowLatency: "unknown"}
 }
 
@@ -68,9 +74,13 @@ type controller struct {
 	desired, waitingNetwork bool
 	guardPending            bool
 	suspended               bool
+	restartPending          bool
 	retryAt, startedAt      time.Time
 	backoff                 time.Duration
 	lowLatencyError         string
+	chain                   *chainRun
+	health                  *healthCheck
+	failoverEvents          []failoverEvent
 }
 
 type savedPlan struct {
@@ -115,6 +125,14 @@ func (c *controller) profiles() (Profiles, error) {
 			return p, errors.New("active VPN profile is missing")
 		}
 	}
+	if len(p.Chains) > 32 || (p.ActiveChain != "" && p.Chains[p.ActiveChain] == nil) {
+		return p, errors.New("invalid VPN chain selection or store")
+	}
+	for name, members := range p.Chains {
+		if err := p.validateChain(name, members); err != nil {
+			return p, err
+		}
+	}
 	return p, nil
 }
 
@@ -146,21 +164,32 @@ func (c *controller) network() (*plan, error) {
 }
 
 func (c *controller) config(port int) (string, []byte, error) {
-	profiles, err := c.profiles()
-	if err != nil {
-		return "", nil, err
-	}
-	if profiles.Active == "" {
-		return "", nil, errors.New("import and select a VPN profile")
+	var name string
+	var cfg []byte
+	if c.chain != nil {
+		cfg = renderChainXray(c.chain.profiles, port, c.run)
+	} else {
+		profiles, err := c.profiles()
+		if err != nil {
+			return "", nil, err
+		}
+		if profiles.ActiveChain != "" {
+			cfg = renderChainXray(newChainRun(profiles).profiles, port, c.run)
+		} else {
+			name = profiles.Active
+			if name == "" {
+				return "", nil, errors.New("import and select a VPN profile")
+			}
+			cfg = renderXray(profiles.Entries[name], port)
+		}
 	}
 	if err := private(c.xray, 0700); err != nil {
 		return "", nil, errors.New("missing or unsafe ARM64 Xray executable")
 	}
-	cfg := renderXray(profiles.Entries[profiles.Active], port)
 	if err := testXray(c.xray, cfg); err != nil {
 		return "", nil, err
 	}
-	return profiles.Active, cfg, nil
+	return name, cfg, nil
 }
 
 func (c *controller) prepare(s Settings, saved *plan, ownedPID int) (plan, error) {
@@ -249,6 +278,29 @@ func (c *controller) start() error {
 	if err != nil {
 		return err
 	}
+	if c.chain == nil && c.pid() == 0 {
+		profiles, err := c.profiles()
+		if err != nil {
+			return err
+		}
+		if profiles.ActiveChain != "" {
+			if err := private(c.xray, 0700); err != nil {
+				return errors.New("missing or unsafe ARM64 Xray executable")
+			}
+			c.chain = newChainRun(profiles)
+		}
+	}
+	chain := c.chain
+	if chain != nil && c.pid() == 0 {
+		c.cancelHealthCheck()
+		chain.resetHealth()
+	}
+	if chain != nil && (chain.active < 0 || chain.active != chain.applied) {
+		c.runningProfile = ""
+		if err := c.quiesceCapture(&p); err != nil {
+			return err
+		}
+	}
 	var cfg []byte
 	var profile string
 	if c.pid() == 0 {
@@ -275,9 +327,16 @@ func (c *controller) start() error {
 		return errors.Join(err, c.quiesceCapture(&p))
 	}
 	if c.pid() == 0 {
-		c.child, err = startChild(xrayCommand(context.Background(), c.xray, cfg, "run", "-config", "stdin:"))
+		var sockets []string
+		if chain != nil {
+			sockets = append(sockets, filepath.Join(c.run, routeSocket))
+			for i := range chain.profiles {
+				sockets = append(sockets, probeSocket(c.run, i))
+			}
+		}
+		c.child, err = c.startXray(cfg, sockets)
 		if err != nil {
-			return errors.New("cannot start Xray")
+			return err
 		}
 		c.runningProfile = profile
 		c.startedAt = time.Now()
@@ -285,8 +344,23 @@ func (c *controller) start() error {
 	if err := c.waitListeners(p.Port); err != nil {
 		return errors.Join(err, c.stop(false))
 	}
+	if chain != nil {
+		if chain.active != chain.applied {
+			if err := c.applyChainRoute(); err != nil {
+				chain.applied = unknownRoute
+				return err
+			}
+			chain.applied = chain.active
+		}
+		if chain.active < 0 {
+			return nil
+		}
+	}
 	if err := f[3].apply(false, false); err != nil {
-		return err
+		return errors.Join(err, c.quiesceCapture(&p))
+	}
+	if chain != nil {
+		c.runningProfile = chain.names[chain.active]
 	}
 	if s.LowLatency {
 		c.lowLatencyError = errorText(c.enableLowLatency())
@@ -341,7 +415,7 @@ func (c *controller) stop(clean bool) error {
 		return errors.Join(err, c.child.stop(3*time.Second))
 	}
 	if p != nil {
-		err = guards(*p)
+		err = errors.Join(guards(*p), p.firewall()[3].apply(true, false))
 	}
 	if err := errors.Join(err, c.child.stop(3*time.Second)); err != nil {
 		return err
@@ -355,9 +429,6 @@ func (c *controller) stop(clean bool) error {
 		return nil
 	}
 	f := p.firewall()
-	if err := f[3].apply(true, false); err != nil {
-		return err
-	}
 	if err := p.setRoutes(false); err != nil {
 		return err
 	}
@@ -389,13 +460,32 @@ func (c *controller) report() status {
 		s.LastError = c.intentError
 	}
 	s.LowLatencyErr = c.lowLatencyError
+	s.FailoverEvents = append(s.FailoverEvents, c.failoverEvents...)
+	if c.chain != nil {
+		s.RunningChain = c.chain.name
+	}
 	var err error
 	s.Settings, err = c.settings()
 	if err != nil {
 		s.State, s.Message = "error", err.Error()
 	}
 	if profiles, err := c.profiles(); err == nil {
-		s.ActiveProfile = profiles.Active
+		s.ActiveChain = profiles.ActiveChain
+		if s.ActiveChain == "" {
+			s.ActiveProfile = profiles.Active
+		}
+		if profiles.Chains != nil {
+			s.Chains = profiles.Chains
+		}
+		if c.chain != nil {
+			s.SelectionPending = c.chain.name != s.ActiveChain ||
+				!slices.Equal(c.chain.names, profiles.Chains[s.ActiveChain])
+			for i, name := range c.chain.names {
+				s.SelectionPending = s.SelectionPending || !reflect.DeepEqual(c.chain.profiles[i], profiles.Entries[name])
+			}
+		} else if c.pid() != 0 {
+			s.SelectionPending = s.ActiveChain != "" || c.runningProfile != s.ActiveProfile
+		}
 		for name := range profiles.Entries {
 			s.Profiles = append(s.Profiles, name)
 		}
@@ -433,10 +523,16 @@ func (c *controller) report() status {
 			_, s.Listeners, _ = listenerState(p.Port)
 		}
 	}
+	protected := s.PID != 0 && s.GuardIPv4 && s.GuardIPv6 && s.ListenerGuard && s.PolicyRouting && s.Listeners
+	routeReady := c.chain == nil || (c.chain.active >= 0 && c.chain.active == c.chain.applied)
 	switch {
-	case s.PID != 0 && s.GuardIPv4 && s.GuardIPv6 && s.ListenerGuard && s.Capture && s.PolicyRouting && s.Listeners:
+	case protected && s.Capture && routeReady:
 		if s.State == "stopped" {
 			s.State = "running"
+		}
+	case protected && !s.Capture && c.chain != nil && c.chain.active < 0 && c.chain.applied == c.chain.active:
+		if s.State == "stopped" {
+			s.State = "waiting_vpn"
 		}
 	case s.PID != 0 || s.Capture || s.ListenerGuard || s.PolicyRouting || (p != nil && (!s.GuardIPv4 || !s.GuardIPv6)):
 		if s.Message == "" {
@@ -453,6 +549,9 @@ func (c *controller) report() status {
 		s.State = "waiting_network"
 	} else if c.desired && s.Recovering {
 		s.State = "recovering"
+	}
+	if c.chain != nil && s.State != "running" {
+		s.RunningProfile = ""
 	}
 	if mode, err := wifiMode(); err != nil {
 		s.LowLatency = "unknown"
@@ -509,8 +608,9 @@ func (c *controller) configure(data []byte) error {
 
 func (c *controller) updateProfiles(action string, data []byte) error {
 	var req struct {
-		Name string `json:"name"`
-		Link string `json:"link,omitempty"`
+		Name  string `json:"name"`
+		Link  string `json:"link,omitempty"`
+		Chain bool   `json:"chain,omitempty"`
 	}
 	if err := decode(data, &req); err != nil {
 		return err
@@ -523,6 +623,9 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 		return err
 	}
 	if action == "import" {
+		if req.Chain {
+			return errors.New("import requires a VPN profile")
+		}
 		if _, ok := profiles.Entries[req.Name]; !ok && len(profiles.Entries) >= 32 {
 			return errors.New("profile store is full")
 		}
@@ -537,10 +640,23 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 			return err
 		}
 		profiles.Entries[req.Name] = p
+		if profiles.ActiveChain == "" {
+			profiles.Active = req.Name
+		}
+	} else if req.Chain {
+		if _, ok := profiles.Chains[req.Name]; !ok {
+			return errors.New("VPN chain does not exist")
+		}
+		profiles.ActiveChain = req.Name
 	} else if _, ok := profiles.Entries[req.Name]; !ok {
 		return errors.New("VPN profile does not exist")
+	} else {
+		profiles.Active, profiles.ActiveChain = req.Name, ""
 	}
-	profiles.Active = req.Name
+	return c.saveProfiles(profiles)
+}
+
+func (c *controller) saveProfiles(profiles Profiles) error {
 	if err := writePrivate(filepath.Join(c.home, "profiles.json"), profiles); err != nil {
 		return errors.New("cannot save private profiles")
 	}

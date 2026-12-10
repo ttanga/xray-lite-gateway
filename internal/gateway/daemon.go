@@ -162,6 +162,11 @@ func controllerLoop(c *controller, queue <-chan operation, ticks <-chan time.Tim
 	snapshot := c.report()
 	nextSample := time.Now().Add(monitorInterval)
 	for {
+		check := c.health
+		var healthResult <-chan bool
+		if check != nil {
+			healthResult = check.result
+		}
 		select {
 		case op := <-queue:
 			if op.context.Err() != nil {
@@ -184,6 +189,10 @@ func controllerLoop(c *controller, queue <-chan operation, ticks <-chan time.Tim
 				}
 				return
 			}
+		case healthy := <-healthResult:
+			if c.finishHealthCheck(time.Now(), check, healthy) {
+				snapshot = c.report()
+			}
 		case now := <-ticks:
 			sample := !now.Before(nextSample)
 			if sample {
@@ -193,6 +202,7 @@ func controllerLoop(c *controller, queue <-chan operation, ticks <-chan time.Tim
 			}
 			lastRetry, lastFailure := c.retryAt, c.failure
 			changed := c.maintain(now, sample, snapshot)
+			c.startHealthCheck(now)
 			if changed || lastRetry != c.retryAt || lastFailure != c.failure || snapshot.PID != c.pid() {
 				snapshot = c.report()
 			}

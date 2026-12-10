@@ -87,6 +87,27 @@ func xrayCommand(ctx context.Context, binary string, config []byte, args ...stri
 	return cmd
 }
 
+func (c *controller) startXray(config []byte, sockets []string) (*child, error) {
+	// The Controller holds the process lock and reuses these paths only when
+	// its previous child has exited. SIGKILL can leave sockets behind.
+	for _, socket := range sockets {
+		info, err := os.Lstat(socket)
+		switch {
+		case err == nil && info.Mode()&os.ModeSocket != 0:
+			if err := os.Remove(socket); err != nil {
+				return nil, errors.New("cannot remove stale Xray socket")
+			}
+		case !errors.Is(err, os.ErrNotExist):
+			return nil, errors.New("unsafe Xray socket")
+		}
+	}
+	child, err := startChild(xrayCommand(context.Background(), c.xray, config, "run", "-config", "stdin:"))
+	if err != nil {
+		return nil, errors.New("cannot start Xray")
+	}
+	return child, nil
+}
+
 func testXray(binary string, config []byte) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()

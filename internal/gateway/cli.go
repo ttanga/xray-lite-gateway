@@ -24,7 +24,7 @@ type request struct {
 }
 
 var commands = []string{"version", "preflight", "start", "stop", "restart", "status", "check", "cleanup",
-	"configure", "import", "select", "shutdown", "crash-xray"}
+	"configure", "import", "select", "chains", "shutdown", "crash-xray"}
 
 func CLI(args []string, input io.Reader, output, stderr io.Writer) int {
 	if len(args) == 0 || (len(args) == 1 && slices.Contains([]string{"help", "--help", "-h"}, args[0])) {
@@ -109,7 +109,7 @@ func CLI(args []string, input io.Reader, output, stderr io.Writer) int {
 		req := request{Schema: schema, Action: action}
 		var err error
 		switch action {
-		case "configure", "import", "select":
+		case "configure", "import", "select", "chains":
 			req.Data, err = io.ReadAll(io.LimitReader(input, maxJSON+1))
 			var value any
 			if err != nil || decode(req.Data, &value) != nil || value == nil {
@@ -235,16 +235,13 @@ func (c *controller) execute(req request) (status, bool) {
 		if err = c.setDesired(true); err == nil {
 			if err = c.resume(); err == nil {
 				if req.Action == "restart" {
-					err = c.stop(false)
+					c.restartPending = true
 				}
-				if err == nil {
-					err = c.attemptStart(time.Now())
-				} else {
-					c.scheduleRetry(time.Now(), err)
-				}
+				err = c.attemptStart(time.Now())
 			}
 		}
 	case "stop", "cleanup":
+		c.resetChain()
 		err = errors.Join(c.setDesired(false), c.stop(req.Action == "cleanup"))
 	case "shutdown", "_maintenance":
 		if req.Action == "shutdown" {
@@ -253,6 +250,7 @@ func (c *controller) execute(req request) (status, bool) {
 		if err == nil {
 			c.suspended = true
 			c.clearRetry()
+			c.resetChain()
 			err = c.stop(false)
 		}
 	case "crash-xray":
@@ -267,6 +265,8 @@ func (c *controller) execute(req request) (status, bool) {
 		err = c.configure(req.Data)
 	case "import", "select":
 		err = c.updateProfiles(req.Action, req.Data)
+	case "chains":
+		err = c.saveChain(req.Data)
 	default:
 		err = errors.New("unsupported controller command")
 	}
@@ -278,7 +278,7 @@ func (c *controller) execute(req request) (status, bool) {
 		}
 	}
 	s := c.report()
-	if err == nil && (req.Action == "start" || req.Action == "restart") && s.State != "running" {
+	if err == nil && (req.Action == "start" || req.Action == "restart") && s.State != "running" && s.State != "waiting_vpn" {
 		err = errors.New(s.Message)
 	}
 	if err != nil {

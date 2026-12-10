@@ -420,7 +420,7 @@ func (p plan) verifyRoute() error {
 var legacyProcess = regexp.MustCompile(`(/pixel6a-gateway/|/p6a-mc-test/)[^ ]*(watchdog|boot-gateway|gatewayd-supervise|gatewayd)`)
 var legacyChain = regexp.MustCompile(`(^|\s)(P6A_[A-Z0-9_]+|XLG_(FORWARD|INPUT|CAPTURE))(\s|$)`)
 
-func checkConflicts(xray string, allowedXray int) error {
+func checkConflicts(xray string, ownedXray int) error {
 	out, err := system("", "ps", "-A", "-o", "PID,NAME,ARGS")
 	if err != nil {
 		return err
@@ -439,7 +439,7 @@ func checkConflicts(xray string, allowedXray int) error {
 			(f[1] == "sh" && len(f) > 3 && legacyProcess.MatchString(f[3])) {
 			return fmt.Errorf("Pixel Gateway is active")
 		}
-		if pid != allowedXray && (f[1] == "xray" || strings.HasSuffix(f[2], "/xray")) {
+		if pid != ownedXray && (f[1] == "xray" || strings.HasSuffix(f[2], "/xray")) {
 			path := "/proc/" + f[0] + "/exe"
 			executable, err := os.Readlink(path)
 			image, _ := os.Stat(path)
