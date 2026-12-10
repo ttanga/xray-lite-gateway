@@ -25,6 +25,7 @@ class Context:
         ctx.owned = False
         ctx.hop = ctx.iface = ""
         ctx.default = None
+        ctx.original_autostart = None
 
     def default_route(ctx):
         out = run("route", "-n", "get", "-inet", "default").stdout
@@ -44,7 +45,7 @@ class Context:
         require(run(*ctx.adb, "get-state").stdout.strip() == "device", "INVALID: ADB")
         s = ctx.xl("status")
         require(s.get("state") == "running" and s.get("desired_running"), "INVALID: start Gateway first")
-        require(not s["settings"]["autostart"], "INVALID: disable Autostart before suite")
+        ctx.original_autostart = s["settings"]["autostart"]
         ctx.settings = s["settings"]
         ctx.version = s["gateway_version"]
         ctx.hop = str(ipaddress.IPv4Address(s["lan"]["address"]))
@@ -52,9 +53,21 @@ class Context:
         ctx.iface = ctx.route().get("interface", "")
         require(bool(ctx.iface), "INVALID: no interface")
         ctx.validate_source()
+        ctx.configure_autostart(False)
         print("Controller", ctx.version, "Pixel", ctx.hop, "Host", ctx.local, "Default", ctx.default, flush=True)
 
     def close(ctx):
+        try:
+            ctx.restore_autostart()
+        finally:
+            ctx.close_routes()
+
+    def restore_autostart(ctx):
+        if ctx.original_autostart is not None:
+            ctx.configure_autostart(ctx.original_autostart)
+            print("RESTORED Autostart:", ctx.original_autostart, flush=True)
+
+    def close_routes(ctx):
         if ctx.owned:
             ctx.verify()
             run("sudo", "-n", "route", "-n", "delete", "-inet", "-host", ctx.target, ctx.hop)
@@ -146,6 +159,8 @@ class Context:
 
     def configure_autostart(ctx, enabled):
         settings = ctx.xl("status")["settings"]
+        if settings["autostart"] == enabled:
+            return
         settings["autostart"] = enabled
         ctx.xl("configure", json.dumps(settings))
         require(ctx.xl("status")["settings"]["autostart"] == enabled, "FAIL: autostart setting")
