@@ -42,6 +42,9 @@ type status struct {
 	ProfileServers map[string]string `json:"profile_servers"`
 	ProfileChecked map[string]time.Time `json:"profile_checked"`
 	ProfileLatencyMS map[string]int64 `json:"profile_latency_ms"`
+	Traffic map[string]trafficSample `json:"traffic"`
+	UptimeSeconds int64 `json:"uptime_seconds"`
+	Checks map[string]checkStats `json:"checks"`
 	Profiles         []string            `json:"profiles"`
 	ActiveChain      string              `json:"active_chain"`
 	RunningChain     string              `json:"running_chain"`
@@ -85,6 +88,8 @@ type controller struct {
 	chain                   *chainRun
 	health                  *healthCheck
 	auxHealth map[int]*healthCheck
+	stats trafficState
+	checks map[string]checkStats
 	failoverEvents          []failoverEvent
 }
 
@@ -185,7 +190,7 @@ func (c *controller) config(port int) (string, []byte, error) {
 			if name == "" {
 				return "", nil, errors.New("import and select a VPN profile")
 			}
-			cfg = renderXray(profiles.Entries[name], port)
+			cfg = renderSingleStatsXray(profiles.Entries[name], port, c.run)
 		}
 	}
 	if err := private(c.xray, 0700); err != nil {
@@ -514,6 +519,10 @@ func (c *controller) report() status {
 	}
 	s.XrayVersion = c.version
 	s.PID = c.pid()
+	if s.PID != 0 && !c.startedAt.IsZero() { s.UptimeSeconds = int64(time.Since(c.startedAt).Seconds()) }
+	if c.stats.child == c.child && s.PID != 0 { s.Traffic = c.stats.samples }
+	s.Checks = make(map[string]checkStats, len(c.checks))
+	for name, value := range c.checks { s.Checks[name] = value }
 	if s.PID != 0 {
 		s.RunningProfile = c.runningProfile
 	}

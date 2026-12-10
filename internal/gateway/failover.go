@@ -303,6 +303,7 @@ func (c *controller) finishHealthCheck(now time.Time, check *healthCheck, health
 	}
 	c.recordHealth(now, check.index, healthy)
 	if healthy { c.chain.latencyMS[check.index] = check.latencyMS } else { c.chain.latencyMS[check.index] = 0 }
+	c.countCheck(c.chain.names[check.index], healthy, check.latencyMS)
 	exhausted := c.chain.exhausted
 	changed := c.applyProbe(now, check.index, check.active, healthy)
 	if check.active && !healthy && c.chain.active >= 0 && c.chain.failures > 0 {
@@ -402,6 +403,7 @@ func (c *controller) collectAux(now time.Time) bool {
 			if c.chain == nil || check.child != c.child || !check.child.running() || c.waitingNetwork { continue }
 			c.recordHealth(now,i,healthy)
 			if healthy { c.chain.latencyMS[i] = check.latencyMS } else { c.chain.latencyMS[i] = 0 }
+			c.countCheck(c.chain.names[i], healthy, check.latencyMS)
 			if !check.manual && c.chain.failures > 0 && i > c.chain.active {
 				if healthy { c.chain.prepared[i] = now } else { c.chain.prepared[i] = time.Time{} }
 			}

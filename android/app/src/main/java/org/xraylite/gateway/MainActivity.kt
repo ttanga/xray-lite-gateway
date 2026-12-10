@@ -167,16 +167,16 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
         )
     }
     ModalNavigationDrawer(drawerState = drawer, drawerContent = {
-        ModalDrawerSheet {
+        ModalDrawerSheet(modifier = Modifier.width((androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp * 0.55f).dp)) {
             Spacer(Modifier.height(24.dp))
-            for (item in listOf("Diagnostics", "About")) {
+            for (item in listOf("Diagnostics", "Statistics", "About")) {
                 NavigationDrawerItem(label = { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { Text(item); if (item == "About" && updatesAvailable) UpdateDot() } }, selected = page == item, onClick = { page = item; scope.launch { drawer.close() } })
             }
         }
     }) {
     Scaffold(
         topBar = {
-            TopAppBar(title = { Text("Xray Lite Gateway") }, navigationIcon = {
+            TopAppBar(title = { Text(if (page == "Home") "Xray Lite Gateway" else page) }, navigationIcon = {
                 Box {
                     IconButton(onClick = { scope.launch { drawer.open() } }) {
                         Box {
@@ -273,6 +273,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                                 if (running && actual.isNotBlank()) status.optJSONObject("profile_servers")?.optString(actual)?.takeIf { it.isNotBlank() }?.let {
                                     Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                                 }
+                                TrafficPanel(status, null)
                                 if (selectionPending) Text("VPN selection changed. Apply to switch.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
@@ -292,6 +293,19 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                     if (status != null) NetworkSettings(status, !busy) { run(Action.CONFIGURE, it) }
                     else Text("Connect to the local controller to continue.")
                 }
+                "Statistics" -> if (status != null) {
+                    TrafficPanel(status, null)
+                    val events = status.optJSONArray("failover_events")
+                    for (reason in listOf("failover", "failback")) {
+                        val count = (0 until (events?.length() ?: 0)).count { events?.optJSONObject(it)?.optString("reason") == reason }
+                        Text("$reason (recent events): $count")
+                    }
+                    for (name in status.optJSONArray("profiles").strings()) {
+                        HorizontalDivider()
+                        Text(name, style = MaterialTheme.typography.titleMedium)
+                        TrafficPanel(status, name)
+                    }
+                } else Text("Statistics unavailable")
                 "Diagnostics" -> {
                     val context = LocalContext.current
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -376,6 +390,7 @@ private fun UpdateDot() {
 @Composable
 private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSONObject?, (ScreenState) -> Unit) -> Unit) {
     var addMenu by remember { mutableStateOf(false) }
+    var expandedProfiles by remember { mutableStateOf(setOf<String>()) }
     var profileMenu by remember { mutableStateOf<String?>(null) }
     var chainMenu by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<String?>(null) }
@@ -509,9 +524,11 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                     status.optJSONObject("profile_servers")?.optString(profile)?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
                 ProfileLatency(status, profile)
+                IconButton(onClick = { expandedProfiles = if (profile in expandedProfiles) expandedProfiles - profile else expandedProfiles + profile }, modifier = Modifier.size(40.dp)) { Text(if (profile in expandedProfiles) "⌃" else "⌄", style = MaterialTheme.typography.titleLarge) }
                 IconButton(onClick = { submit(Action.PROBE, JSONObject().put("name", profile)) {} }, enabled = enabled, modifier = Modifier.size(40.dp).semantics { contentDescription = "Check $profile" }) { Text("↻") }
                 IconButton(onClick = { profileMenu = profile }, enabled = enabled, modifier = Modifier.size(48.dp)) { Text("⋮", style = MaterialTheme.typography.headlineSmall) }
             }
+            if (profile in expandedProfiles) Column(Modifier.padding(12.dp)) { TrafficPanel(status, profile) }
         }
     }
     profileMenu?.let { profile ->
@@ -677,5 +694,42 @@ private fun NetworkSettings(status: JSONObject, enabled: Boolean, submit: (JSONO
                     .put("destination", destination.trim()).put("port", lan?.optInt("port", 15080) ?: 15080)
             ))
         }, enabled = enabled) { Text("Save LAN settings") }
+    }
+}
+
+@Composable
+private fun TrafficPanel(status: JSONObject, profile: String?) {
+    val traffic = status.optJSONObject("traffic")
+    val names = if (profile != null) listOf(profile) else traffic?.keys()?.asSequence()?.toList().orEmpty()
+    fun total(key: String): Long = names.sumOf { traffic?.optJSONObject(it)?.optLong(key) ?: 0L }
+    fun bytes(value: Long): String = when {
+        value >= 1000000000L -> String.format(java.util.Locale.US, "%.2f GB", value / 1e9)
+        value >= 1000000L -> String.format(java.util.Locale.US, "%.1f MB", value / 1e6)
+        value >= 1000L -> String.format(java.util.Locale.US, "%.1f KB", value / 1e3)
+        else -> "$value B"
+    }
+    fun speed(value: Long) = String.format(java.util.Locale.US, "%.2f Mbps", value * 8.0 / 1e6)
+    HorizontalDivider()
+    if (traffic == null || (profile != null && !traffic.has(profile))) {
+        Text("Traffic statistics unavailable", style = MaterialTheme.typography.bodySmall)
+    } else Row(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Column(Modifier.weight(1f)) {
+            Text("↓ Download", style = MaterialTheme.typography.labelMedium)
+            Text(bytes(total("down")), style = MaterialTheme.typography.titleLarge)
+            Text(speed(total("down_rate")))
+        }
+        Column(Modifier.weight(1f)) {
+            Text("↑ Upload", style = MaterialTheme.typography.labelMedium)
+            Text(bytes(total("up")), style = MaterialTheme.typography.titleLarge)
+            Text(speed(total("up_rate")))
+        }
+    }
+    if (profile == null) {
+        val sec = status.optLong("uptime_seconds")
+        Text("Uptime: " + String.format(java.util.Locale.US, "%02d:%02d:%02d", sec / 3600, sec / 60 % 60, sec % 60))
+    } else status.optJSONObject("checks")?.optJSONObject(profile)?.let {
+        val ok = it.optLong("ok")
+        Text("Checks: $ok successful / ${it.optLong("failed")} failed")
+        if (ok > 0) Text("Average latency: ${it.optLong("total_ms") / ok} ms")
     }
 }
