@@ -100,6 +100,19 @@ jobs:
           scripts/sign-apk.sh
           scripts/build-bpf-rro.sh build/pixel-gateway-bpf-rro-v03.zip
 
+      - name: Verify production APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=build/xray-lite-gateway.apk
+          aapt="$ANDROID_HOME/build-tools/36.0.0/aapt"
+          badging=$("$aapt" dump badging "$apk")
+          if grep -q '^application-debuggable' <<< "$badging"; then
+            echo "Refusing to publish a debuggable APK" >&2
+            exit 1
+          fi
+          ls -lh "$apk"
+
       - name: Upload signed APK
         uses: actions/upload-artifact@v4
         with:

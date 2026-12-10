@@ -1,18 +1,6 @@
 package org.xraylite.gateway
 
 import android.os.Bundle
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Dns
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ArrowDownward
-import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.foundation.clickable
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
@@ -219,7 +207,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
             NavigationBar {
                 for (item in listOf("Home", "Profiles", "Settings")) {
                     NavigationBarItem(selected = page == item, onClick = { page = item },
-                        icon = { Icon(when(item) { "Home" -> Icons.Filled.Home; "Profiles" -> Icons.Filled.Dns; else -> Icons.Filled.Settings }, contentDescription = null, modifier = Modifier.size(28.dp)) }, label = { Text(item) })
+                        icon = { Icon(androidx.compose.ui.res.painterResource(when(item) { "Home" -> R.drawable.ic_material_home; "Profiles" -> R.drawable.ic_material_dns; else -> R.drawable.ic_material_settings }), contentDescription = null, modifier = Modifier.size(28.dp)) }, label = { Text(item) })
                 }
             }
         }
@@ -298,7 +286,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                                     Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                             Text(choice?.first ?: shownChain.ifBlank { shownProfile }.ifBlank { "Choose VPN" }, modifier = Modifier.weight(1f, fill = false), style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onSurface)
-                                            Icon(Icons.Filled.ExpandMore, "Choose VPN", modifier = Modifier.size(28.dp))
+                                            Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_material_expand_more), "Choose VPN", modifier = Modifier.size(28.dp))
                                         }
                                         Text(if (choice?.second ?: shownChain.isNotBlank()) "VPN chain" else "VPN profile", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
@@ -602,7 +590,7 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                     status.optJSONObject("profile_servers")?.optString(profile)?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
                 Box(Modifier.width(64.dp), contentAlignment = Alignment.Center) { ProfileLatency(status, profile) }
-                IconButton(onClick = { submit(Action.READ_PROFILE, JSONObject().put("name", profile)) { next -> if (next.status?.optBoolean("ok") == true) { editLink = next.status.optString("edit_link"); editProfile = profile } } }, enabled = enabled, modifier = Modifier.size(48.dp)) { Icon(Icons.Filled.Edit, "Edit profile") }
+                IconButton(onClick = { submit(Action.READ_PROFILE, JSONObject().put("name", profile)) { next -> if (next.status?.optBoolean("ok") == true) { editLink = next.status.optString("edit_link"); editProfile = profile } } }, enabled = enabled, modifier = Modifier.size(48.dp)) { Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_material_edit), "Edit profile") }
             }
             if (profile in expandedProfiles) Column(Modifier.padding(12.dp)) { TrafficPanel(status, profile) }
         }
@@ -623,7 +611,7 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
             OutlinedCard(Modifier.fillMaxWidth().clickable { expandedChains = if (chain in expandedChains) expandedChains - chain else expandedChains + chain }, border = androidx.compose.foundation.BorderStroke(if (selected) 2.dp else 1.dp,
                 if (selected) green else MaterialTheme.colorScheme.outlineVariant)) {
                 Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) { Text(chain, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f)); Box(Modifier.width(80.dp), contentAlignment = Alignment.Center) { if (chain == status.optString("running_chain")) ProfileLatency(status, running) }; IconButton(onClick = { editingChain = chain }, enabled = enabled, modifier = Modifier.size(48.dp)) { Icon(Icons.Filled.Edit, "Edit chain") } }
+                    Row(verticalAlignment = Alignment.CenterVertically) { Text(chain, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f)); Box(Modifier.width(80.dp), contentAlignment = Alignment.Center) { if (chain == status.optString("running_chain")) ProfileLatency(status, running) }; IconButton(onClick = { editingChain = chain }, enabled = enabled, modifier = Modifier.size(48.dp)) { Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_material_edit), "Edit chain") } }
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -787,7 +775,7 @@ private fun TrafficPanel(status: JSONObject, profile: String?, chainMembers: Lis
      } else Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         Column(Modifier.weight(1f).fillMaxWidth(), horizontalAlignment = Alignment.Start) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(Icons.Filled.ArrowDownward, null, modifier = Modifier.size(26.dp))
+                Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_material_arrow_downward), null, modifier = Modifier.size(26.dp))
                 Text("Download", style = MaterialTheme.typography.titleMedium)
             }
             Text(bytes(total("down")), style = MaterialTheme.typography.headlineSmall)
@@ -795,7 +783,7 @@ private fun TrafficPanel(status: JSONObject, profile: String?, chainMembers: Lis
         }
         Column(Modifier.weight(1f).fillMaxWidth(), horizontalAlignment = Alignment.Start) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(Icons.Filled.ArrowUpward, null, modifier = Modifier.size(26.dp))
+                Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_material_arrow_upward), null, modifier = Modifier.size(26.dp))
                 Text("Upload", style = MaterialTheme.typography.titleMedium)
             }
             Text(bytes(total("up")), style = MaterialTheme.typography.headlineSmall)
@@ -825,9 +813,9 @@ private fun VpnChoiceCard(name: String, chain: Boolean, selected: Boolean, statu
         border = androidx.compose.foundation.BorderStroke(if (selected) 2.dp else 1.dp, if (selected) green else MaterialTheme.colorScheme.outlineVariant)) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Icon(if (chain) Icons.Filled.Link else Icons.Filled.Dns, null, tint = if (selected) green else MaterialTheme.colorScheme.onSurfaceVariant)
+                Icon(androidx.compose.ui.res.painterResource(if (chain) R.drawable.ic_material_link else R.drawable.ic_material_dns), null, tint = if (selected) green else MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                if (selected) Icon(Icons.Filled.CheckCircle, "Selected", tint = green)
+                if (selected) Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_material_check_circle), "Selected", tint = green)
             }
             for ((index, member) in members.withIndex()) {
                 val health = status.optJSONObject("profile_health")?.optString(member)
@@ -891,7 +879,7 @@ private fun ProfileEditor(original: String, initialLink: String, status: JSONObj
     Spacer(Modifier.height(24.dp))
     HorizontalDivider()
     TextButton(onClick = { delete = true }, enabled = enabled, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
-        Icon(Icons.Filled.Delete, null)
+        Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_material_delete), null)
         Spacer(Modifier.width(8.dp))
         Text("Delete profile")
     }
