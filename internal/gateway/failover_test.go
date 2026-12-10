@@ -32,6 +32,30 @@ func TestChainLifecycle(t *testing.T) {
 	}
 	stubChainLAN(t, &c)
 	mismatchRoute := stubChainRouting(t, &c)
+	const testBlock = "-A XLG2_HIL_VPN -d 192.0.2.50/32 -p tcp -m tcp --dport 443 -j DROP"
+	const testFault = "-N " + hilVPNChain + "\n" + hilVPNHook + "\n" + testBlock + "\n"
+	hilRules := testFault
+	cleanupReadback := false
+	keepHILRules := false
+	run := runAndroidCommand
+	runAndroidCommand = func(input, tool string, args ...string) (string, error) {
+		out, err := run(input, tool, args...)
+		if tool == "iptables-restore" && strings.Contains(input, "-X "+hilVPNChain) {
+			want := "*filter\n-D OUTPUT -j " + hilVPNChain + "\n-D" + testBlock[2:] + "\n-X " + hilVPNChain + "\nCOMMIT\n"
+			if input != want {
+				t.Fatalf("unexpected HIL cleanup: %s", input)
+			}
+			cleanupReadback = false
+			if !keepHILRules {
+				hilRules = ""
+			}
+		}
+		if tool == "iptables" && slices.Equal(args, []string{"-w", "5", "-t", "filter", "-S"}) {
+			cleanupReadback = true
+			out += hilRules + "-A OUTPUT -j ACCEPT\n"
+		}
+		return out, err
+	}
 	token := strings.Repeat("a", 64)
 	api := localAPI(token, func(_ context.Context, req request) (status, bool) {
 		result, _ := c.execute(req)
@@ -54,6 +78,9 @@ func TestChainLifecycle(t *testing.T) {
 	}
 
 	assertTraffic(post("start", "", true), "primary")
+	if hilRules != "" || !cleanupReadback {
+		t.Fatal("Start did not remove and read back the HIL firewall rules")
+	}
 	if c.chain != nil || c.health != nil {
 		t.Fatal("legacy single-profile selection enabled chain checks")
 	}
@@ -66,8 +93,22 @@ func TestChainLifecycle(t *testing.T) {
 		t.Fatalf("chain selection or order was lost: %+v", s)
 	}
 	assertTraffic(s, "primary")
+	hilRules = testFault
+	keepHILRules = true
+	s = post("restart", "", false)
+	if s.Capture || !s.GuardIPv4 || !s.GuardIPv6 || !strings.Contains(s.Message, "HIL rules remain") {
+		t.Fatalf("unconfirmed HIL cleanup did not fail closed: %+v", s)
+	}
+	c.maintain(time.Now().Add(time.Minute), true, s)
+	if c.pid() != 0 || c.report().Capture || hilRules == "" {
+		t.Fatal("ordinary recovery reopened capture or removed the fault after cleanup failed")
+	}
+	keepHILRules = false
 	s = post("restart", "", true)
 	assertTraffic(s, "")
+	if hilRules != "" || !cleanupReadback {
+		t.Fatal("Restart did not remove and read back the HIL firewall rules")
+	}
 	if s.State != "waiting_vpn" || s.RunningChain != "home" || s.SelectionPending || s.PID == 0 {
 		t.Fatalf("chain did not begin behind the guards: %+v", s)
 	}
@@ -95,11 +136,35 @@ func TestChainLifecycle(t *testing.T) {
 		return c.report()
 	}
 	assertTraffic(probe("primary", false, true), "primary")
+	hilRules = testFault
+	var preparedAt time.Time
 	for range failureLimit - 1 {
-		assertTraffic(probe("primary", true, false), "primary")
+		s = probe("primary", true, false)
+		assertTraffic(s, "primary")
+		check := c.auxHealth[1]
+		if check == nil || check.manual {
+			t.Fatal("active failure did not launch a standby probe")
+		}
+		check.cancel()
+		result := make(chan bool, 1)
+		result <- true
+		c.auxHealth[1] = &healthCheck{index: 1, child: c.child, cancel: func() {}, result: result}
+		preparedAt = now.Add(time.Second)
+		if !c.collectAux(preparedAt) {
+			t.Fatal("standby result was not collected")
+		}
+		s = c.report()
+		if s.ActiveProbeFailures == 0 || s.ProfileProbeKinds["primary"] != "active" ||
+			s.ProfileProbeKinds["backup"] != "standby" || !s.ProfileChecked["backup"].Equal(preparedAt) {
+			t.Fatalf("missing standby diagnostics: %+v", s)
+		}
 	}
-	assertTraffic(probe("primary", true, false), "")
-	assertTraffic(probe("backup", false, true), "backup")
+	s = probe("primary", true, false)
+	assertTraffic(s, "backup")
+	last := s.FailoverEvents[len(s.FailoverEvents)-1]
+	if last.Reason != "failover" || last.PreparedAt == nil || !last.PreparedAt.Equal(preparedAt) || hilRules == "" {
+		t.Fatalf("failover did not use the standby result or removed the HIL fault: %+v", last)
+	}
 	assertTraffic(probe("backup", true, true), "backup")
 	assertTraffic(probe("primary", false, true), "backup")
 	assertChild()

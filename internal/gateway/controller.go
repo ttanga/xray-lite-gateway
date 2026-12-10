@@ -23,41 +23,44 @@ var errReservedPort = errors.New("listener port is reserved for the local API")
 var regexpVersion = regexp.MustCompile(`^[0-9]+(\.[0-9]+){1,3}([-+][A-Za-z0-9.-]+)?$`)
 
 type status struct {
-	Desired          bool                `json:"desired_running"`
-	Recovering       bool                `json:"recovering"`
-	WaitingNetwork   bool                `json:"waiting_network"`
-	LastError        string              `json:"last_error,omitempty"`
-	LowLatencyErr    string              `json:"low_latency_error,omitempty"`
-	APIVersion       int                 `json:"api_version,omitempty"`
-	Controller       string              `json:"controller,omitempty"`
-	APIListening     bool                `json:"api_listening"`
-	Schema           int                 `json:"schema"`
-	OK               bool                `json:"ok"`
-	State            string              `json:"state"`
-	GatewayVersion   string              `json:"gateway_version"`
-	XrayVersion      string              `json:"xray_version"`
-	ActiveProfile    string              `json:"active_profile"`
-	RunningProfile   string              `json:"running_profile"`
-	ProfileHealth map[string]string `json:"profile_health"`
-	ProfileServers map[string]string `json:"profile_servers"`
-	ProfileChecked map[string]time.Time `json:"profile_checked"`
-	Profiles         []string            `json:"profiles"`
-	ActiveChain      string              `json:"active_chain"`
-	RunningChain     string              `json:"running_chain"`
-	Chains           map[string][]string `json:"chains"`
-	SelectionPending bool                `json:"selection_pending"`
-	FailoverEvents   []failoverEvent     `json:"failover_events"`
-	PID              int                 `json:"xray_pid"`
-	Settings         Settings            `json:"settings"`
-	LAN              *plan               `json:"lan,omitempty"`
-	GuardIPv4        bool                `json:"guard_ipv4"`
-	GuardIPv6        bool                `json:"guard_ipv6"`
-	ListenerGuard    bool                `json:"listener_guard"`
-	Capture          bool                `json:"capture"`
-	PolicyRouting    bool                `json:"policy_routing"`
-	Listeners        bool                `json:"listeners"`
-	LowLatency       string              `json:"low_latency"`
-	Message          string              `json:"message"`
+	Desired             bool                 `json:"desired_running"`
+	Recovering          bool                 `json:"recovering"`
+	WaitingNetwork      bool                 `json:"waiting_network"`
+	LastError           string               `json:"last_error,omitempty"`
+	LowLatencyErr       string               `json:"low_latency_error,omitempty"`
+	APIVersion          int                  `json:"api_version,omitempty"`
+	Controller          string               `json:"controller,omitempty"`
+	APIListening        bool                 `json:"api_listening"`
+	Schema              int                  `json:"schema"`
+	OK                  bool                 `json:"ok"`
+	State               string               `json:"state"`
+	GatewayVersion      string               `json:"gateway_version"`
+	XrayVersion         string               `json:"xray_version"`
+	ActiveProfile       string               `json:"active_profile"`
+	RunningProfile      string               `json:"running_profile"`
+	ProfileHealth       map[string]string    `json:"profile_health"`
+	ProfileServers      map[string]string    `json:"profile_servers"`
+	ProfileChecked      map[string]time.Time `json:"profile_checked"`
+	ProfileProbeKinds   map[string]string    `json:"profile_probe_kinds,omitempty"`
+	ProfilePorts        map[string]int       `json:"profile_ports,omitempty"`
+	ActiveProbeFailures int                  `json:"active_probe_failures"`
+	Profiles            []string             `json:"profiles"`
+	ActiveChain         string               `json:"active_chain"`
+	RunningChain        string               `json:"running_chain"`
+	Chains              map[string][]string  `json:"chains"`
+	SelectionPending    bool                 `json:"selection_pending"`
+	FailoverEvents      []failoverEvent      `json:"failover_events"`
+	PID                 int                  `json:"xray_pid"`
+	Settings            Settings             `json:"settings"`
+	LAN                 *plan                `json:"lan,omitempty"`
+	GuardIPv4           bool                 `json:"guard_ipv4"`
+	GuardIPv6           bool                 `json:"guard_ipv6"`
+	ListenerGuard       bool                 `json:"listener_guard"`
+	Capture             bool                 `json:"capture"`
+	PolicyRouting       bool                 `json:"policy_routing"`
+	Listeners           bool                 `json:"listeners"`
+	LowLatency          string               `json:"low_latency"`
+	Message             string               `json:"message"`
 }
 
 func baseStatus(state string) status {
@@ -78,12 +81,13 @@ type controller struct {
 	guardPending            bool
 	suspended               bool
 	restartPending          bool
+	hilCleanupFailed        bool
 	retryAt, startedAt      time.Time
 	backoff                 time.Duration
 	lowLatencyError         string
 	chain                   *chainRun
 	health                  *healthCheck
-	auxHealth map[int]*healthCheck
+	auxHealth               map[int]*healthCheck
 	failoverEvents          []failoverEvent
 }
 
@@ -469,10 +473,24 @@ func (c *controller) report() status {
 		s.RunningChain = c.chain.name
 		s.ProfileHealth = make(map[string]string)
 		s.ProfileChecked = make(map[string]time.Time)
+		s.ProfileProbeKinds = make(map[string]string)
+		s.ActiveProbeFailures = c.chain.failures
 		for i, name := range c.chain.names {
-			if i < len(c.chain.results) { s.ProfileHealth[name] = c.chain.results[i]; if !c.chain.checked[i].IsZero() { s.ProfileChecked[name] = c.chain.checked[i] } }
-			if c.auxHealth[i] != nil { s.ProfileHealth[name] = "checking" }
-			if c.health != nil && c.health.index == i { s.ProfileHealth[name] = "checking" }
+			if i < len(c.chain.results) {
+				s.ProfileHealth[name] = c.chain.results[i]
+				if !c.chain.checked[i].IsZero() {
+					s.ProfileChecked[name] = c.chain.checked[i]
+				}
+			}
+			if kind := c.chain.probeKinds[i]; kind != "" {
+				s.ProfileProbeKinds[name] = kind
+			}
+			if c.auxHealth[i] != nil {
+				s.ProfileHealth[name] = "checking"
+			}
+			if c.health != nil && c.health.index == i {
+				s.ProfileHealth[name] = "checking"
+			}
 		}
 	}
 	var err error
@@ -498,8 +516,10 @@ func (c *controller) report() status {
 			s.SelectionPending = s.ActiveChain != "" || c.runningProfile != s.ActiveProfile
 		}
 		s.ProfileServers = make(map[string]string)
+		s.ProfilePorts = make(map[string]int)
 		for name, profile := range profiles.Entries {
 			s.ProfileServers[name] = profile.Server
+			s.ProfilePorts[name] = profile.Port
 			s.Profiles = append(s.Profiles, name)
 		}
 		slices.Sort(s.Profiles)

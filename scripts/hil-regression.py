@@ -7,7 +7,8 @@ from pathlib import Path
 import signal
 import sys
 import time
-from hil.context import Context
+from hil.context import Context, defer_interrupts
+from hil.vpn_chain import VpnChain
 
 def interrupt(signum, _frame):
     raise KeyboardInterrupt(signal.Signals(signum).name)
@@ -53,12 +54,22 @@ def main():
         p.error("--disruptive required")
     config = json.loads(a.config.read_text()) if a.config.exists() else {}
     a.serial = a.serial or config.get("serial", "27081JEGR16707")
-    a.egress = a.egress or config.get("expected_egress")
+    chain_selected = any(getattr(t, "NEEDS_VPN_CHAIN", False) for t in selected)
+    a.vpn_chain = None
+    if chain_selected and a.disruptive:
+        if "vpn_chain" in config:
+            try:
+                a.vpn_chain = VpnChain.from_config(config, a.serial)
+            except (KeyError, TypeError, ValueError, RuntimeError) as e:
+                p.error(f"invalid vpn_chain config: {e}")
+        elif only or group == "vpn-chain":
+            p.error("VPN chain scenarios require vpn_chain config")
+    a.egress = a.egress or config.get("expected_egress") or (a.vpn_chain.primary.egress if a.vpn_chain else None)
     a.dns = a.dns or config.get("dns", "104.20.23.154,172.66.147.243")
     if not a.egress:
         p.error("--egress or expected_egress in config required")
     ctx = Context(a)
-    signal.signal(signal.SIGTERM, interrupt)
+    handlers = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
     stage = "environment"
     failed = False
     passed = skipped = 0
@@ -68,6 +79,10 @@ def main():
             stage = t.NAME
             if t.DISRUPTIVE and not a.disruptive:
                 print("SKIP", stage, "(--disruptive required)", flush=True)
+                skipped += 1
+                continue
+            if getattr(t, "NEEDS_VPN_CHAIN", False) and not a.vpn_chain:
+                print("SKIP", stage, "(vpn_chain config required)", flush=True)
                 skipped += 1
                 continue
             start = time.monotonic()
@@ -85,10 +100,14 @@ def main():
         failed = True
     finally:
         try:
-            ctx.close()
+            with defer_interrupts():
+                ctx.close()
         except (Exception, KeyboardInterrupt) as e:
             print("Cleanup:", e, file=sys.stderr)
             failed = True
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
     print(f"PASS={passed} SKIP={skipped} FAILED={int(failed)}")
     return int(failed)
 

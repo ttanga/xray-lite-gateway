@@ -232,14 +232,7 @@ func (c *controller) execute(req request) (status, bool) {
 	case "preflight":
 		err = c.preflight()
 	case "start", "restart":
-		if err = c.setDesired(true); err == nil {
-			if err = c.resume(); err == nil {
-				if req.Action == "restart" {
-					c.restartPending = true
-				}
-				err = c.attemptStart(time.Now())
-			}
-		}
+		err = c.startExplicit(req.Action == "restart")
 	case "stop", "cleanup":
 		c.resetChain()
 		err = errors.Join(c.setDesired(false), c.stop(req.Action == "cleanup"))

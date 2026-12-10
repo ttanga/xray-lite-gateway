@@ -1,7 +1,9 @@
+from contextlib import contextmanager
 import ipaddress
 import json
 import re
 import shlex
+import signal
 import subprocess as sp
 import sys
 import time
@@ -10,8 +12,8 @@ def require(ok, msg):
     if not ok:
         raise RuntimeError(msg)
 
-def run(*cmd, check=True, timeout=20, data=None):
-    r = sp.run(cmd, input=data, text=True, capture_output=True, timeout=timeout)
+def run(*cmd, check=True, timeout=20, data=None, isolate=False):
+    r = sp.run(cmd, input=data, text=True, capture_output=True, timeout=timeout, start_new_session=isolate)
     if check and r.returncode:
         raise RuntimeError(f"{cmd[0]} exit {r.returncode}: {r.stderr.strip()}")
     return r
@@ -29,6 +31,19 @@ def network_error(output):
     )]
     return " / ".join(lines)[:500] or None
 
+@contextmanager
+def defer_interrupts():
+    pending = []
+    signals = (signal.SIGINT, signal.SIGTERM)
+    handlers = {sig: signal.signal(sig, lambda signum, _: pending.append(signum)) for sig in signals}
+    try:
+        yield
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    if pending:
+        raise KeyboardInterrupt(signal.Signals(pending[0]).name)
+
 class Context:
     def __init__(ctx, args):
         ctx.a = args
@@ -40,14 +55,15 @@ class Context:
         ctx.default = None
         ctx.original_intent = None
         ctx.scenario = "environment"
+        ctx.vpn_fault = None
 
     def default_route(ctx):
         out = run("route", "-n", "get", "-inet", "default").stdout
         fields = dict(re.findall(r"^\s*(\w+):\s*(.+)$", out, re.M))
         return fields.get("gateway"), fields.get("interface")
 
-    def validate_source(ctx):
-        ctx.local = run("ipconfig", "getifaddr", ctx.iface).stdout.strip()
+    def validate_source(ctx, iface=None):
+        ctx.local = run("ipconfig", "getifaddr", iface or ctx.iface).stdout.strip()
         lan = ctx.settings["lan"]
         for address, key in ((ctx.local, "source"), (ctx.target, "destination")):
             require(ipaddress.ip_address(address) in ipaddress.ip_network(lan.get(key) or "0.0.0.0/0", strict=False), "INVALID: address outside " + key)
@@ -57,13 +73,18 @@ class Context:
         ipaddress.IPv4Address(ctx.a.egress)
         for answer in ctx.a.dns.split(","):
             ipaddress.IPv4Address(answer)
-        require(sp.run(["sudo", "-v"]).returncode == 0, "INVALID: sudo")
         require(run(*ctx.adb, "get-state").stdout.strip() == "device", "INVALID: ADB")
+        chain = getattr(ctx.a, "vpn_chain", None)
+        if chain:
+            chain.verify_device(ctx)
         s = ctx.xl("status")
         require(not s["desired_running"] or s["state"] == "running", "INVALID: Gateway with Desired Start is not ready")
         ctx.settings = s["settings"]
         ctx.version = s["gateway_version"]
         ctx.default = ctx.default_route()
+        if chain:
+            ctx.vpn_fault = chain.preflight(ctx, s)
+        require(sp.run(["sudo", "-v"]).returncode == 0, "INVALID: sudo")
         ctx.original_intent = s["desired_running"], s["settings"]["autostart"]
         ctx.configure_autostart(False)
 
@@ -79,10 +100,16 @@ class Context:
             ctx.prepare()
 
     def close(ctx):
-        try:
-            ctx.restore_intent()
-        finally:
-            ctx.close_routes()
+        errors = []
+        actions = [ctx.restore_intent, ctx.close_routes]
+        if ctx.vpn_fault:
+            actions.insert(0, ctx.vpn_fault.close)
+        for action in actions:
+            try:
+                action()
+            except (Exception, KeyboardInterrupt) as e:
+                errors.append(str(e))
+        require(not errors, "\n".join(errors))
 
     def restore_intent(ctx):
         if ctx.original_intent is None:
@@ -122,8 +149,8 @@ class Context:
         if ctx.default is not None:
             require(ctx.default_route() == ctx.default, "INVALID: default route changed")
 
-    def root(ctx, cmd, data=None):
-        return run(*ctx.adb, "shell", "-T", "su -c " + shlex.quote(cmd), data=data).stdout.strip()
+    def root(ctx, cmd, data=None, *, isolate=False):
+        return run(*ctx.adb, "shell", "-T", "su -c " + shlex.quote(cmd), data=data, isolate=isolate).stdout.strip()
 
     def xl(ctx, cmd, data=None):
         s = json.loads(ctx.root(ctx.base + "xray-lite " + cmd + " --json", data))
@@ -203,7 +230,7 @@ class Context:
             ctx.traffic_failure(phase, protocol, "wrong test route", route, details, error)
         return route
 
-    def traffic(ctx, blocked=False, *, phase="recovered"):
+    def traffic(ctx, blocked=False, *, phase="recovered", expected_egress=None):
         if blocked:
             phase = "blocked"
         probes = (
@@ -215,7 +242,7 @@ class Context:
         )
         egress = None
         for protocol, command, interpret in probes:
-            details = {"actual egress IP": egress}
+            details = {"actual egress IP": egress, "expected egress IP": expected_egress or ctx.a.egress}
             ctx.verify_probe_route(phase, protocol, details)
             start = time.monotonic()
             try:
@@ -260,7 +287,7 @@ class Context:
             return "TCP probe error"
         if not fields or http == "000":
             return "HTTP status unavailable"
-        if ips != [ctx.a.egress]:
+        if ips != [details["expected egress IP"]]:
             return "wrong egress IP"
         return None
 
@@ -325,8 +352,8 @@ class Context:
     def wait_for(ctx, fn, seconds, label):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
-            if fn():
-                return
+            if result := fn():
+                return result
             time.sleep(2)
         raise RuntimeError("FAIL: timeout: " + label)
 
