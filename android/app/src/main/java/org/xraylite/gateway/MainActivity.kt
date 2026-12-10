@@ -430,12 +430,14 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
         val selected = profile == active
         val isRunning = profile == running && status.optString("state") == "running"
         OutlinedCard(Modifier.fillMaxWidth(), border = androidx.compose.foundation.BorderStroke(1.dp,
-            if (selected) green else MaterialTheme.colorScheme.outlineVariant)) {
+            if (selected || isRunning) green else MaterialTheme.colorScheme.outlineVariant)) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (selected) Text("✓", color = green, style = MaterialTheme.typography.titleLarge,
                         modifier = Modifier.padding(end = 10.dp))
                     Text(profile, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    IconButton(onClick = { submit(Action.PROBE, JSONObject().put("name", profile)) {} }, enabled = enabled,
+                        modifier = Modifier.semantics { contentDescription = "Check $profile" }) { Text("↻") }
                     Box {
                         IconButton(onClick = { profileMenu = profile }, enabled = enabled) { Text("⋮") }
                         DropdownMenu(expanded = profileMenu == profile, onDismissRequest = { profileMenu = null }) {
@@ -447,10 +449,11 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                         }
                     }
                 }
+                status.optJSONObject("profile_servers")?.optString(profile)?.takeIf { it.isNotBlank() }?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     val health = status.optJSONObject("profile_health")?.optString(profile)
                     val (label, color) = when (health) {
-                        "available" -> "Available" to green
+                        "available" -> if (isRunning) "Available" to green else "Last check OK" to MaterialTheme.colorScheme.onSurfaceVariant
                         "unavailable" -> "Unavailable" to MaterialTheme.colorScheme.error
                         "checking" -> "Checking" to androidx.compose.ui.graphics.Color(0xFFE0A040)
                         else -> "Not checked" to MaterialTheme.colorScheme.onSurfaceVariant
@@ -459,6 +462,10 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                     if (selected) Text("Selected", color = green)
                     if (isRunning) Text("● Running", color = green)
                     else if (profile == running) Text("Not running", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                status.optJSONObject("profile_checked")?.optString(profile)?.takeIf { it.isNotBlank() }?.let { time ->
+                    val local = runCatching { DateTimeFormatter.ofPattern("dd MMM HH:mm:ss").withZone(ZoneId.systemDefault()).format(Instant.parse(time)) }.getOrDefault(time)
+                    Text("Last checked: $local", style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
@@ -479,7 +486,12 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                 if (chain == activeChain) green else MaterialTheme.colorScheme.outlineVariant)) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(chain, style = MaterialTheme.typography.titleMedium)
-                    Text(chains.optJSONArray(chain).strings().joinToString(" → "))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        chains.optJSONArray(chain).strings().forEachIndexed { index, member ->
+                            if (index > 0) Text("→")
+                            Text(member, color = if (chain == status.optString("running_chain") && member == running && status.optString("state") == "running") green else MaterialTheme.colorScheme.onSurface)
+                        }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (chain == activeChain) Text("Selected", color = green, modifier = Modifier.weight(1f))
                         else TextButton(onClick = {

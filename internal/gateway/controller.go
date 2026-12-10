@@ -39,6 +39,8 @@ type status struct {
 	ActiveProfile    string              `json:"active_profile"`
 	RunningProfile   string              `json:"running_profile"`
 	ProfileHealth map[string]string `json:"profile_health"`
+	ProfileServers map[string]string `json:"profile_servers"`
+	ProfileChecked map[string]time.Time `json:"profile_checked"`
 	Profiles         []string            `json:"profiles"`
 	ActiveChain      string              `json:"active_chain"`
 	RunningChain     string              `json:"running_chain"`
@@ -81,6 +83,7 @@ type controller struct {
 	lowLatencyError         string
 	chain                   *chainRun
 	health                  *healthCheck
+	auxHealth map[int]*healthCheck
 	failoverEvents          []failoverEvent
 }
 
@@ -465,8 +468,10 @@ func (c *controller) report() status {
 	if c.chain != nil {
 		s.RunningChain = c.chain.name
 		s.ProfileHealth = make(map[string]string)
+		s.ProfileChecked = make(map[string]time.Time)
 		for i, name := range c.chain.names {
-			if i < len(c.chain.results) { s.ProfileHealth[name] = c.chain.results[i] }
+			if i < len(c.chain.results) { s.ProfileHealth[name] = c.chain.results[i]; if !c.chain.checked[i].IsZero() { s.ProfileChecked[name] = c.chain.checked[i] } }
+			if c.auxHealth[i] != nil { s.ProfileHealth[name] = "checking" }
 			if c.health != nil && c.health.index == i { s.ProfileHealth[name] = "checking" }
 		}
 	}
@@ -492,7 +497,9 @@ func (c *controller) report() status {
 		} else if c.pid() != 0 {
 			s.SelectionPending = s.ActiveChain != "" || c.runningProfile != s.ActiveProfile
 		}
-		for name := range profiles.Entries {
+		s.ProfileServers = make(map[string]string)
+		for name, profile := range profiles.Entries {
+			s.ProfileServers[name] = profile.Server
 			s.Profiles = append(s.Profiles, name)
 		}
 		slices.Sort(s.Profiles)

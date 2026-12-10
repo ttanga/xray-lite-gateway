@@ -97,8 +97,8 @@ type chainRun struct {
 	failures    int
 	successes   []int
 	results []string
-	backupCursor int
-	backupAt time.Time
+	checked []time.Time
+	prepared []time.Time
 	cursor      int
 	left        int
 	priorityDue bool
@@ -123,6 +123,8 @@ func (chain *chainRun) resetHealth() {
 		active: -1, applied: -1, lost: -1, left: len(chain.names), successes: chain.successes}
 	clear(chain.successes)
 	chain.results = make([]string, len(chain.names))
+	chain.checked = make([]time.Time, len(chain.names))
+	chain.prepared = make([]time.Time, len(chain.names))
 }
 
 func (chain *chainRun) nextProbe(now time.Time) (index int, traffic, ready bool) {
@@ -161,6 +163,8 @@ func (c *controller) applyProbe(now time.Time, index int, traffic, healthy bool)
 	if traffic {
 		if healthy {
 			chain.failures = 0
+			c.cancelAux(true)
+			clear(chain.prepared)
 		} else {
 			chain.failures++
 		}
@@ -172,7 +176,15 @@ func (c *controller) applyProbe(now time.Time, index int, traffic, healthy bool)
 		chain.active, chain.lost, chain.nextAt = -1, index, now
 		chain.cursor, chain.left = (index+1)%len(chain.names), len(chain.names)-1
 		clear(chain.successes)
-		if chain.left == 0 {
+		for i := index+1; i < len(chain.names); i++ {
+			if !chain.prepared[i].IsZero() && now.Sub(chain.prepared[i]) <= healthInterval {
+				chain.activate(now, i, "failover")
+				break
+			}
+		}
+		c.cancelAux(true)
+		clear(chain.prepared)
+		if chain.active < 0 && chain.left == 0 {
 			c.exhaustChain(now)
 		}
 		return true
@@ -218,12 +230,20 @@ type healthCheck struct {
 	index  int
 	active bool
 	background bool
+	manual bool
 	child  *child
 	cancel context.CancelFunc
 	result chan bool
 }
 
+func (c *controller) cancelAux(preparationOnly bool) {
+	for i, check := range c.auxHealth {
+		if !preparationOnly || !check.manual { check.cancel(); delete(c.auxHealth, i) }
+	}
+}
+
 func (c *controller) cancelHealthCheck() {
+	c.cancelAux(false)
 	if c.health != nil {
 		c.health.cancel()
 		c.health = nil
@@ -241,18 +261,11 @@ func (c *controller) startHealthCheck(now time.Time) {
 		return
 	}
 	index, active, ready := c.chain.nextProbe(now)
-	background := false
-	if !ready {
-		if c.chain.active < 0 || c.chain.active+1 >= len(c.chain.names) || now.Before(c.chain.backupAt) { return }
-		count := len(c.chain.names)-c.chain.active-1
-		index = c.chain.active+1+c.chain.backupCursor%count
-		c.chain.backupCursor++
-		c.chain.backupAt = now.Add(healthInterval)
-		background = true
-	}
+	if !ready { return }
+	if check := c.auxHealth[index]; check != nil { check.cancel(); delete(c.auxHealth, index) }
 	socket := probeSocket(c.run, index)
 	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
-	check := &healthCheck{index: index, active: active, background: background, child: c.child, cancel: cancel, result: make(chan bool, 1)}
+	check := &healthCheck{index: index, active: active, child: c.child, cancel: cancel, result: make(chan bool, 1)}
 	c.health = check
 	go func() {
 		defer cancel()
@@ -269,14 +282,18 @@ func (c *controller) finishHealthCheck(now time.Time, check *healthCheck, health
 	if c.waitingNetwork || !c.retryAt.IsZero() || check.child != c.child || !check.child.running() {
 		return false
 	}
-	if healthy { c.chain.results[check.index] = "available" } else { c.chain.results[check.index] = "unavailable" }
-	if check.background { return true }
+	c.recordHealth(now, check.index, healthy)
 	exhausted := c.chain.exhausted
-	if c.applyProbe(now, check.index, check.active, healthy) {
+	changed := c.applyProbe(now, check.index, check.active, healthy)
+	if check.active && !healthy && c.chain.active >= 0 && c.chain.failures > 0 {
+		for i := c.chain.active+1; i < len(c.chain.names); i++ { c.startAux(i, false) }
+	}
+	if changed {
 		_ = c.attemptStart(now)
 		return true
 	}
-	return !exhausted && c.chain.exhausted
+	_ = exhausted
+	return true
 }
 
 var healthRoots = sync.OnceValue(func() *x509.CertPool {
@@ -332,4 +349,48 @@ func probeHTTPS(ctx context.Context, socket, target string, roots *x509.CertPool
 	}
 	response.Body.Close()
 	return response.StatusCode == http.StatusNoContent
+}
+
+func (c *controller) recordHealth(now time.Time, index int, healthy bool) {
+	c.chain.checked[index] = now.UTC()
+	if healthy { c.chain.results[index] = "available" } else { c.chain.results[index] = "unavailable" }
+}
+
+func (c *controller) startAux(index int, manual bool) {
+	if c.auxHealth == nil { c.auxHealth = make(map[int]*healthCheck) }
+	if c.auxHealth[index] != nil || (c.health != nil && c.health.index == index) { return }
+	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
+	check := &healthCheck{index:index, manual:manual, child:c.child, cancel:cancel, result:make(chan bool,1)}
+	c.auxHealth[index] = check
+	socket := probeSocket(c.run,index)
+	go func(){ defer cancel(); check.result <- probeHTTPS(ctx,socket,healthURL,healthRoots()) }()
+}
+
+func (c *controller) collectAux(now time.Time) bool {
+	changed := false
+	for i, check := range c.auxHealth {
+		select {
+		case healthy := <-check.result:
+			delete(c.auxHealth,i)
+			check.cancel()
+			if c.chain == nil || check.child != c.child || !check.child.running() || c.waitingNetwork { continue }
+			c.recordHealth(now,i,healthy)
+			if !check.manual && c.chain.failures > 0 && i > c.chain.active {
+				if healthy { c.chain.prepared[i] = now } else { c.chain.prepared[i] = time.Time{} }
+			}
+			changed = true
+		default:
+		}
+	}
+	return changed
+}
+
+func (c *controller) manualProbe(data []byte) error {
+	var req struct { Name string `json:"name"` }
+	if err := decode(data,&req); err != nil { return err }
+	if c.chain == nil || c.pid() == 0 || c.waitingNetwork || !c.desired { return errors.New("Start a chain containing this profile to check it") }
+	i := slices.Index(c.chain.names,req.Name)
+	if i < 0 { return errors.New("Profile is outside the running chain") }
+	c.startAux(i,true)
+	return nil
 }

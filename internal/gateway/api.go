@@ -98,7 +98,7 @@ func localAPI(token string, command dispatch) *http.Server {
 				if r.Method == http.MethodPost {
 					method, action = http.MethodPost, "configure"
 				}
-			case "/v1/start", "/v1/stop", "/v1/restart", "/v1/check", "/v1/import", "/v1/select", "/v1/chains", "/v1/delete":
+			case "/v1/start", "/v1/stop", "/v1/restart", "/v1/check", "/v1/import", "/v1/select", "/v1/chains", "/v1/delete", "/v1/probe":
 				method, action = http.MethodPost, r.URL.Path[len("/v1/"):]
 			default:
 				w.WriteHeader(http.StatusNotFound)
@@ -118,7 +118,7 @@ func localAPI(token string, command dispatch) *http.Server {
 				w.WriteHeader(http.StatusRequestEntityTooLarge)
 				return
 			}
-			requiresData := action == "configure" || action == "import" || action == "select" || action == "chains" || action == "delete"
+			requiresData := action == "configure" || action == "import" || action == "select" || action == "chains" || action == "delete" || action == "probe"
 			if requiresData != (len(body) != 0) {
 				w.WriteHeader(http.StatusBadRequest)
 				return

@@ -267,6 +267,8 @@ func (c *controller) execute(req request) (status, bool) {
 		err = c.updateProfiles(req.Action, req.Data)
 	case "chains":
 		err = c.saveChain(req.Data)
+	case "probe":
+		err = c.manualProbe(req.Data)
 	default:
 		err = errors.New("unsupported controller command")
 	}
