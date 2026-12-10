@@ -628,7 +628,7 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 	if err := decode(data, &req); err != nil {
 		return err
 	}
-	if !namePattern.MatchString(req.Name) {
+	if (req.Chain && !validChainName(req.Name)) || (!req.Chain && !namePattern.MatchString(req.Name)) {
 		return errors.New("profile name must contain 1..64 ASCII letters, digits, dashes or underscores")
 	}
 	profiles, err := c.profiles()

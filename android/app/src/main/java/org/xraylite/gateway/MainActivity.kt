@@ -88,7 +88,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
     var initialized by remember { mutableStateOf(false) }
     var confirmation by remember { mutableStateOf<Action?>(null) }
     var page by remember { mutableStateOf("Home") }
-    var menu by remember { mutableStateOf(false) }
+    val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val requests = remember { Mutex() }
@@ -163,40 +163,39 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
             dismissButton = { TextButton(onClick = { confirmation = null }) { Text("Cancel") } },
         )
     }
+    ModalNavigationDrawer(drawerState = drawer, drawerContent = {
+        ModalDrawerSheet {
+            Spacer(Modifier.height(24.dp))
+            for (item in listOf("Diagnostics", "About")) {
+                NavigationDrawerItem(label = { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { Text(item); if (item == "About" && updatesAvailable) UpdateDot() } }, selected = page == item, onClick = { page = item; scope.launch { drawer.close() } })
+            }
+        }
+    }) {
     Scaffold(
         topBar = {
             TopAppBar(title = { Text("Xray Lite Gateway") }, navigationIcon = {
                 Box {
-                    IconButton(onClick = { menu = true }) {
+                    IconButton(onClick = { scope.launch { drawer.open() } }) {
                         Box {
                             Text("☰", style = MaterialTheme.typography.headlineSmall)
                             if (updatesAvailable) Box(Modifier.align(Alignment.TopEnd).offset(x = 5.dp, y = (-2).dp)) { UpdateDot() }
                         }
                     }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        for (item in listOf("Diagnostics", "About")) {
-                            DropdownMenuItem(text = {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text(item)
-                                    if (item == "About" && updatesAvailable) UpdateDot()
-                                }
-                            }, onClick = { menu = false; page = item })
-                        }
-                    }
+
                 }
             })
         },
         bottomBar = {
             NavigationBar {
-                for ((item, symbol) in listOf("Home" to "⌂", "Profiles" to "◇", "Settings" to "⚙")) {
+                for (item in listOf("Home", "Profiles", "Settings")) {
                     NavigationBarItem(selected = page == item, onClick = { page = item },
-                        icon = { Text(symbol, style = MaterialTheme.typography.titleLarge) }, label = { Text(item) })
+                        icon = { Icon(androidx.compose.ui.res.painterResource(when(item) { "Home" -> android.R.drawable.ic_menu_view; "Profiles" -> android.R.drawable.ic_menu_agenda; else -> android.R.drawable.ic_menu_preferences }), contentDescription = null, modifier = Modifier.size(30.dp)) }, label = { Text(item) })
                 }
             }
         }
     ) { padding ->
-        Column(Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Column(Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()).padding(if (page == "Profiles") 12.dp else 20.dp),
+            verticalArrangement = Arrangement.spacedBy(if (page == "Profiles") 6.dp else 14.dp)) {
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (screen.message.isNotBlank()) SelectionContainer { Text(screen.message) }
             if (!busy) when (screen.state) {
@@ -260,6 +259,16 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                     else Text("Connect to the local controller to continue.")
                 }
                 "Diagnostics" -> {
+                    val context = LocalContext.current
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Diagnostics", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                        IconButton(onClick = {
+                            val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Diagnostics", state + "\\n" + screen.message + "\\n" + (status?.toString(2) ?: "")))
+                        }, modifier = Modifier.semantics { contentDescription = "Copy diagnostics" }) { Icon(androidx.compose.ui.res.painterResource(android.R.drawable.ic_menu_save), null) }
+                    }
+                    Button(onClick = { run(Action.CHECK) }, enabled = installed && !busy) { Text("Run network checks") }
+                    OutlinedButton(onClick = { run(Action.STATUS) }, enabled = !busy) { Text("Refresh status") }
                     Text(state, style = MaterialTheme.typography.titleLarge)
                     status?.let {
                         it.optJSONObject("lan")?.let { lan -> Text("LAN: ${lan.optString("interface")} · ${lan.optString("address")} · ${lan.optString("subnet")}") }
@@ -272,8 +281,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                         Text("Autostart: ${if (settings?.optBoolean("autostart") == true) "Enabled" else "Disabled"}")
                         FailoverEvents(it)
                     }
-                    Button(onClick = { run(Action.CHECK) }, enabled = installed && !busy) { Text("Check") }
-                    OutlinedButton(onClick = { run(Action.STATUS) }, enabled = !busy) { Text("Refresh") }
+
                 }
                 "About" -> {
                     val context = LocalContext.current
@@ -313,6 +321,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
             }
         }
     }
+    }
 }
 
 @Composable
@@ -326,6 +335,7 @@ private fun UpdateDot() {
 private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSONObject?, (ScreenState) -> Unit) -> Unit) {
     var addMenu by remember { mutableStateOf(false) }
     var profileMenu by remember { mutableStateOf<String?>(null) }
+    var chainMenu by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf(false) }
     var link by remember { mutableStateOf("") }
@@ -431,45 +441,27 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
         val selected = profile == active
         val isRunning = profile == running && status.optString("state") == "running"
         OutlinedCard(Modifier.fillMaxWidth(), border = androidx.compose.foundation.BorderStroke(1.dp,
-            if (selected || isRunning) green else MaterialTheme.colorScheme.outlineVariant)) {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (selected) Text("✓", color = green, style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.padding(end = 10.dp))
-                    Text(profile, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                    IconButton(onClick = { submit(Action.PROBE, JSONObject().put("name", profile)) {} }, enabled = enabled,
-                        modifier = Modifier.semantics { contentDescription = "Check $profile" }) { Text("↻") }
-                    Box {
-                        IconButton(onClick = { profileMenu = profile }, enabled = enabled) { Text("⋮") }
-                        DropdownMenu(expanded = profileMenu == profile, onDismissRequest = { profileMenu = null }) {
-                            DropdownMenuItem(text = { Text("Select") }, enabled = !selected, onClick = {
-                                profileMenu = null
-                                submit(Action.SELECT, JSONObject().put("name", profile)) {}
-                            })
-                            DropdownMenuItem(text = { Text("Delete") }, onClick = { profileMenu = null; deleting = profile })
-                        }
-                    }
+            if (isRunning) green else if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)) {
+            Row(Modifier.padding(horizontal = 10.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                val health = status.optJSONObject("profile_health")?.optString(profile)
+                val color = when (health) {
+                    "available" -> green
+                    "unavailable" -> MaterialTheme.colorScheme.error
+                    "checking" -> androidx.compose.ui.graphics.Color(0xFFE0A040)
+                    else -> MaterialTheme.colorScheme.outline
                 }
-                status.optJSONObject("profile_servers")?.optString(profile)?.takeIf { it.isNotBlank() }?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val health = status.optJSONObject("profile_health")?.optString(profile)
-                    val (label, color) = when (health) {
-                        "available" -> if (isRunning) "Available" to green else "Last check OK" to MaterialTheme.colorScheme.onSurfaceVariant
-                        "unavailable" -> "Unavailable" to MaterialTheme.colorScheme.error
-                        "checking" -> "Checking" to androidx.compose.ui.graphics.Color(0xFFE0A040)
-                        else -> "Not checked" to MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                    Text("● $label", color = color)
-                    if (selected) Text("Selected", color = green)
-                    if (isRunning) Text("● Running", color = green)
-                    else if (profile == running) Text("Not running", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Surface(color = color, shape = CircleShape, modifier = Modifier.size(9.dp).semantics { contentDescription = health.orEmpty().ifBlank { "Not checked" } }) {}
+                Column(Modifier.weight(1f).padding(start = 8.dp)) {
+                    Text(profile, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    status.optJSONObject("profile_servers")?.optString(profile)?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
-                status.optJSONObject("profile_checked")?.optString(profile)?.takeIf { it.isNotBlank() }?.let { time ->
-                    val local = runCatching { DateTimeFormatter.ofPattern("dd MMM HH:mm:ss").withZone(ZoneId.systemDefault()).format(Instant.parse(time)) }.getOrDefault(time)
-                    Text("Last checked: $local", style = MaterialTheme.typography.bodySmall)
-                }
+                IconButton(onClick = { submit(Action.PROBE, JSONObject().put("name", profile)) {} }, enabled = enabled, modifier = Modifier.size(40.dp).semantics { contentDescription = "Check $profile" }) { Text("↻") }
+                IconButton(onClick = { profileMenu = profile }, enabled = enabled, modifier = Modifier.size(40.dp)) { Text("⋮") }
             }
         }
+    }
+    profileMenu?.let { profile ->
+        AlertDialog(onDismissRequest = { profileMenu = null }, title = { Text(profile) }, text = { Column { TextButton(onClick = { profileMenu = null; submit(Action.SELECT, JSONObject().put("name", profile)) {} }) { Text("Select") }; TextButton(onClick = { profileMenu = null; deleting = profile }) { Text("Delete") } } }, confirmButton = { TextButton(onClick = { profileMenu = null }) { Text("Close") } })
     }
     if (names.isEmpty()) Text("No VPN profiles. Tap + to add one.")
     if (chains != null) {
@@ -485,8 +477,8 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
         for (chain in chainNames) {
             OutlinedCard(Modifier.fillMaxWidth(), border = androidx.compose.foundation.BorderStroke(1.dp,
                 if (chain == activeChain) green else MaterialTheme.colorScheme.outlineVariant)) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(chain, style = MaterialTheme.typography.titleMedium)
+                Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) { Text(chain, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f)); IconButton(onClick = { chainMenu = chain }, enabled = enabled, modifier = Modifier.size(40.dp)) { Text("⋮") } }
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -499,16 +491,13 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                             }
                         }
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (chain == activeChain) Text("Selected", color = green, modifier = Modifier.weight(1f))
-                        else TextButton(onClick = {
-                            submit(Action.SELECT, JSONObject().put("name", chain).put("chain", true)) {}
-                        }, enabled = enabled) { Text("Select") }
-                        TextButton(onClick = { editingChain = chain }, enabled = enabled) { Text("Edit order") }
-                    }
+
                 }
             }
         }
+    }
+    chainMenu?.let { chain ->
+        AlertDialog(onDismissRequest = { chainMenu = null }, title = { Text(chain) }, text = { Column { TextButton(onClick = { chainMenu = null; submit(Action.SELECT, JSONObject().put("name", chain).put("chain", true)) {} }) { Text("Select") }; TextButton(onClick = { chainMenu = null; editingChain = chain }) { Text("Edit") } } }, confirmButton = { TextButton(onClick = { chainMenu = null }) { Text("Close") } })
     }
     if (status.optBoolean("selection_pending", running.isNotBlank() && running != active)) {
         Text("Restart Gateway on Home to apply the saved selection.")
@@ -537,8 +526,8 @@ private fun ChainEditor(
     Text(if (originalName.isBlank()) "Add VPN chain" else "Edit VPN chain",
         style = MaterialTheme.typography.headlineSmall)
     OutlinedTextField(name, { name = it }, label = { Text("Chain name") },
-        supportingText = { Text(if (duplicate) "This chain name already exists." else "Use letters A–Z, digits, dashes or underscores.") },
-        enabled = enabled && originalName.isBlank(), isError = duplicate, singleLine = true, modifier = Modifier.fillMaxWidth())
+        supportingText = { Text(if (duplicate) "This chain name already exists." else "Up to 64 characters.") },
+        enabled = enabled, isError = duplicate, singleLine = true, modifier = Modifier.fillMaxWidth())
     Text("First profile has the highest priority.")
     for ((index, profile) in order.withIndex()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -566,10 +555,10 @@ private fun ChainEditor(
     }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Button(onClick = {
-            submit(Action.SAVE_CHAIN, JSONObject().put("name", name).put("profiles", JSONArray(order))) { next ->
+            submit(Action.SAVE_CHAIN, JSONObject().put("name", name.trim()).put("original_name", originalName).put("profiles", JSONArray(order))) { next ->
                 if (next.status?.optBoolean("ok") == true) close()
             }
-        }, enabled = enabled && !duplicate && Regex("[A-Za-z0-9_-]{1,64}").matches(name) && order.isNotEmpty()) { Text("Save chain") }
+        }, enabled = enabled && !duplicate && name.trim().isNotEmpty() && name.trim().codePointCount(0, name.trim().length) <= 64 && name.none { it.isISOControl() } && order.isNotEmpty()) { Text("Save chain") }
         TextButton(onClick = close, enabled = enabled) { Text("Cancel") }
     }
 }

@@ -14,6 +14,9 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 	"syscall"
 	"time"
 )
@@ -28,9 +31,13 @@ const (
 	healthURL = "https://www.gstatic.com/generate_204"
 )
 
+func validChainName(name string) bool {
+	return strings.TrimSpace(name) == name && name != "" && utf8.RuneCountInString(name) <= 64 && strings.IndexFunc(name, unicode.IsControl) < 0
+}
+
 func (p Profiles) validateChain(name string, members []string) error {
-	if !namePattern.MatchString(name) {
-		return errors.New("chain name must contain 1..64 ASCII letters, digits, dashes or underscores")
+	if !validChainName(name) {
+		return errors.New("chain name must contain 1..64 printable characters")
 	}
 	if len(members) == 0 || len(members) > len(p.Entries) {
 		return errors.New("chain must contain one or more distinct VPN profiles")
@@ -48,6 +55,7 @@ func (p Profiles) validateChain(name string, members []string) error {
 func (c *controller) saveChain(data []byte) error {
 	var req struct {
 		Name     string   `json:"name"`
+		OriginalName string `json:"original_name,omitempty"`
 		Profiles []string `json:"profiles"`
 	}
 	if err := decode(data, &req); err != nil {
@@ -62,6 +70,11 @@ func (c *controller) saveChain(data []byte) error {
 	}
 	if p.Chains == nil {
 		p.Chains = make(map[string][]string)
+	}
+	if req.OriginalName != "" && req.OriginalName != req.Name {
+		if p.Chains[req.OriginalName] == nil || p.Chains[req.Name] != nil { return errors.New("original chain missing or new name already exists") }
+		delete(p.Chains, req.OriginalName)
+		if p.ActiveChain == req.OriginalName { p.ActiveChain = req.Name }
 	}
 	if p.Chains[req.Name] == nil && len(p.Chains) >= 32 {
 		return errors.New("VPN chain store is full")
