@@ -69,6 +69,7 @@ func (s Settings) validate() error {
 }
 
 type Profile struct {
+	OriginalLink string `json:"original_link,omitempty"`
 	Server      string   `json:"server"`
 	Port        int      `json:"port"`
 	SNI         string   `json:"sni"`
@@ -294,4 +295,13 @@ func writePrivate(path string, value any) error {
 		return errors.Join(err, closeErr)
 	}
 	return os.Rename(f.Name(), path)
+}
+
+func (p Profile) shareLink(name string) string {
+	if p.OriginalLink != "" { return p.OriginalLink }
+	q := url.Values{"security": {p.Security}, "type": {"tcp"}, "encryption": {"none"}, "sni": {p.SNI}}
+	for key, value := range map[string]string{"flow": p.Flow, "fp": p.Fingerprint, "pbk": p.PublicKey, "sid": p.ShortID, "spx": p.SpiderX, "pqv": p.PQVerify, "alpn": strings.Join(p.ALPN, ",")} {
+		if value != "" { q.Set(key, value) }
+	}
+	return (&url.URL{Scheme: "vless", User: url.User(p.ID), Host: p.Server + ":" + strconv.Itoa(p.Port), RawQuery: q.Encode(), Fragment: name}).String()
 }

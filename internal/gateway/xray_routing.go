@@ -57,7 +57,8 @@ func renderChainXray(profiles []Profile, port int, run string) []byte {
 	}
 	config := xrayConfig(inbounds, outbounds)
 	config["api"] = xrayObject{"tag": "control", "listen": filepath.Join(run, routeSocket) + ",0600",
-		"services": []string{"RoutingService"}}
+		"services": []string{"RoutingService", "StatsService"}}
+	enableTrafficStats(config)
 	config["routing"] = xrayObject{"rules": chainRules(len(profiles), -1)}
 	data, _ := json.Marshal(config)
 	return data

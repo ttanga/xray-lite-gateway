@@ -13,9 +13,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -28,9 +31,13 @@ const (
 	healthURL = "https://www.gstatic.com/generate_204"
 )
 
+func validChainName(name string) bool {
+	return strings.TrimSpace(name) == name && name != "" && utf8.RuneCountInString(name) <= 128 && strings.IndexFunc(name, unicode.IsControl) < 0
+}
+
 func (p Profiles) validateChain(name string, members []string) error {
-	if !namePattern.MatchString(name) {
-		return errors.New("chain name must contain 1..64 ASCII letters, digits, dashes or underscores")
+	if !validChainName(name) {
+		return errors.New("chain name must contain 1..128 printable characters")
 	}
 	if len(members) == 0 || len(members) > len(p.Entries) {
 		return errors.New("chain must contain one or more distinct VPN profiles")
@@ -47,9 +54,10 @@ func (p Profiles) validateChain(name string, members []string) error {
 
 func (c *controller) saveChain(data []byte) error {
 	var req struct {
-		Name       string   `json:"name"`
-		Profiles   []string `json:"profiles"`
-		CreateOnly bool     `json:"create_only,omitempty"`
+		Name         string   `json:"name"`
+		Profiles     []string `json:"profiles"`
+		CreateOnly   bool     `json:"create_only,omitempty"`
+		OriginalName string   `json:"original_name,omitempty"`
 	}
 	if err := decode(data, &req); err != nil {
 		return err
@@ -66,6 +74,16 @@ func (c *controller) saveChain(data []byte) error {
 	}
 	if req.CreateOnly && p.Chains[req.Name] != nil {
 		return errors.New("VPN chain already exists")
+	}
+	if req.OriginalName != "" && req.OriginalName != req.Name {
+		if p.Chains[req.OriginalName] == nil || p.Chains[req.Name] != nil {
+			return errors.New("original chain missing or new name already exists")
+		}
+		delete(p.Chains, req.OriginalName)
+		if p.ActiveChain == req.OriginalName {
+			p.ActiveChain = req.Name
+		}
+
 	}
 	if p.Chains[req.Name] == nil && len(p.Chains) >= 32 {
 		return errors.New("VPN chain store is full")
@@ -112,6 +130,7 @@ type chainRun struct {
 	nextAt               time.Time
 	transition           string
 	transitionPreparedAt *time.Time
+	latencyMS            []int64
 }
 
 func newChainRun(p Profiles) *chainRun {
@@ -132,6 +151,8 @@ func (chain *chainRun) resetHealth() {
 	chain.results = make([]string, len(chain.names))
 	chain.checked = make([]time.Time, len(chain.names))
 	chain.probeKinds = make([]string, len(chain.names))
+	chain.latencyMS = make([]int64, len(chain.names))
+
 	chain.prepared = make([]time.Time, len(chain.names))
 }
 
@@ -245,11 +266,15 @@ type healthCheck struct {
 	child      *child
 	cancel     context.CancelFunc
 	result     chan bool
+	latencyMS  int64
 }
 
 func (c *controller) cancelAux(preparationOnly bool) {
 	for i, check := range c.auxHealth {
-		if !preparationOnly || !check.manual { check.cancel(); delete(c.auxHealth, i) }
+		if !preparationOnly || !check.manual {
+			check.cancel()
+			delete(c.auxHealth, i)
+		}
 	}
 }
 
@@ -272,15 +297,23 @@ func (c *controller) startHealthCheck(now time.Time) {
 		return
 	}
 	index, active, ready := c.chain.nextProbe(now)
-	if !ready { return }
-	if check := c.auxHealth[index]; check != nil { check.cancel(); delete(c.auxHealth, index) }
+	if !ready {
+		return
+	}
+	if check := c.auxHealth[index]; check != nil {
+		check.cancel()
+		delete(c.auxHealth, index)
+	}
 	socket := probeSocket(c.run, index)
 	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
 	check := &healthCheck{index: index, active: active, child: c.child, cancel: cancel, result: make(chan bool, 1)}
 	c.health = check
 	go func() {
 		defer cancel()
-		check.result <- probeHTTPS(ctx, socket, healthURL, healthRoots())
+		started := time.Now()
+		healthy := probeHTTPS(ctx, socket, healthURL, healthRoots())
+		check.latencyMS = max(1, time.Since(started).Milliseconds())
+		check.result <- healthy
 	}()
 }
 
@@ -298,6 +331,13 @@ func (c *controller) finishHealthCheck(now time.Time, check *healthCheck, health
 		kind = "active"
 	}
 	c.recordHealth(now, check.index, kind, healthy)
+	if healthy {
+		c.chain.latencyMS[check.index] = check.latencyMS
+	} else {
+		c.chain.latencyMS[check.index] = 0
+	}
+	c.countCheck(c.chain.names[check.index], healthy, check.latencyMS)
+
 	changed := c.applyProbe(now, check.index, check.active, healthy)
 	if check.active && !healthy && c.chain.active >= 0 && c.chain.failures > 0 {
 		for i := c.chain.active + 1; i < len(c.chain.names); i++ {
@@ -377,13 +417,23 @@ func (c *controller) recordHealth(now time.Time, index int, kind string, healthy
 }
 
 func (c *controller) startAux(index int, manual bool) {
-	if c.auxHealth == nil { c.auxHealth = make(map[int]*healthCheck) }
-	if c.auxHealth[index] != nil || (c.health != nil && c.health.index == index) { return }
+	if c.auxHealth == nil {
+		c.auxHealth = make(map[int]*healthCheck)
+	}
+	if c.auxHealth[index] != nil || (c.health != nil && c.health.index == index) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
-	check := &healthCheck{index:index, manual:manual, child:c.child, cancel:cancel, result:make(chan bool,1)}
+	check := &healthCheck{index: index, manual: manual, child: c.child, cancel: cancel, result: make(chan bool, 1)}
 	c.auxHealth[index] = check
-	socket := probeSocket(c.run,index)
-	go func(){ defer cancel(); check.result <- probeHTTPS(ctx,socket,healthURL,healthRoots()) }()
+	socket := probeSocket(c.run, index)
+	go func() {
+		defer cancel()
+		started := time.Now()
+		healthy := probeHTTPS(ctx, socket, healthURL, healthRoots())
+		check.latencyMS = max(1, time.Since(started).Milliseconds())
+		check.result <- healthy
+	}()
 }
 
 func (c *controller) collectAux(now time.Time) bool {
@@ -401,6 +451,13 @@ func (c *controller) collectAux(now time.Time) bool {
 				kind = "manual"
 			}
 			c.recordHealth(now, i, kind, healthy)
+			if healthy {
+				c.chain.latencyMS[i] = check.latencyMS
+			} else {
+				c.chain.latencyMS[i] = 0
+			}
+			c.countCheck(c.chain.names[i], healthy, check.latencyMS)
+
 			if !check.manual && c.chain.failures > 0 && i > c.chain.active {
 				if healthy {
 					c.chain.prepared[i] = now
@@ -416,11 +473,19 @@ func (c *controller) collectAux(now time.Time) bool {
 }
 
 func (c *controller) manualProbe(data []byte) error {
-	var req struct { Name string `json:"name"` }
-	if err := decode(data,&req); err != nil { return err }
-	if c.chain == nil || c.pid() == 0 || c.waitingNetwork || !c.desired { return errors.New("Start a chain containing this profile to check it") }
-	i := slices.Index(c.chain.names,req.Name)
-	if i < 0 { return errors.New("Profile is outside the running chain") }
-	c.startAux(i,true)
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := decode(data, &req); err != nil {
+		return err
+	}
+	if c.chain == nil || c.pid() == 0 || c.waitingNetwork || !c.desired {
+		return errors.New("Start a chain containing this profile to check it")
+	}
+	i := slices.Index(c.chain.names, req.Name)
+	if i < 0 {
+		return errors.New("Profile is outside the running chain")
+	}
+	c.startAux(i, true)
 	return nil
 }
