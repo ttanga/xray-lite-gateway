@@ -2,7 +2,7 @@
 set -euo pipefail
 SDK="${ANDROID_HOME:?Set ANDROID_HOME}"
 TOOLS="$SDK/build-tools/36.0.0"
-JAR="$SDK/platforms/android-37.0/android.jar"
+JAR="$SDK/platforms/android-36/android.jar"
 OUT="${1:-$PWD/pixel-gateway-bpf-rro.zip}"
 case "$OUT" in /*) ;; *) OUT="$PWD/$OUT";; esac
 [ ! -e "$OUT" ] || { echo "Output already exists" >&2; exit 1; }
@@ -25,15 +25,26 @@ cat > "$W/res/values/bools.xml" <<'EOF'
 EOF
 "$TOOLS/aapt2" compile --dir "$W/res" -o "$W/resources.zip"
 "$TOOLS/aapt2" link -I "$JAR" --manifest "$W/AndroidManifest.xml" --no-resource-deduping --no-resource-removal --auto-add-overlay -o "$W/unsigned.apk" "$W/resources.zip"
-keytool -genkeypair -keystore "$W/key.jks" -storepass android -keypass android -alias overlay -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Pixel Gateway Local Overlay"
+export ANDROID_KEYSTORE="${ANDROID_KEYSTORE:-$HOME/.config/xray-lite-gateway/signing.jks}"
+export ANDROID_KEY_ALIAS="${ANDROID_KEY_ALIAS:-xray-lite-gateway}"
+
+if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ]; then
+    export ANDROID_KEYSTORE_PASSWORD="$(security find-generic-password \
+        -a "$USER" \
+        -s xray-lite-gateway-signing -w)"
+fi
+
+export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+
+test -f "$ANDROID_KEYSTORE"
 "$TOOLS/zipalign" -f 4 "$W/unsigned.apk" "$W/aligned.apk"
-"$TOOLS/apksigner" sign --v4-signing-enabled false --ks "$W/key.jks" --ks-pass pass:android --key-pass pass:android --out "$W/module/system/product/overlay/PixelGatewayBpf.apk" "$W/aligned.apk"
+"$TOOLS/apksigner" sign --v4-signing-enabled false --ks "$ANDROID_KEYSTORE" --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD --out "$W/module/system/product/overlay/PixelGatewayBpf.apk" "$W/aligned.apk"
 "$TOOLS/apksigner" verify "$W/module/system/product/overlay/PixelGatewayBpf.apk"
 cat > "$W/module/module.prop" <<'EOF'
 id=pixel_gateway_bpf_rro
 name=Pixel Gateway BPF resource overlay
-version=0.2
-versionCode=2
+version=0.3
+versionCode=3
 author=Pixel Gateway
 description=Experimental product overlay disabling the Tethering BPF default.
 EOF

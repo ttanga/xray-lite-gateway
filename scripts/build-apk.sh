@@ -47,6 +47,11 @@ if ! command -v "$gradle" >/dev/null 2>&1; then
     printf '%s\n' "Set GRADLE to a Gradle 9.3.1 or 9.5.x executable." >&2
     exit 1
 fi
-"$gradle" --project-dir android --no-daemon "$@" :app:assembleDebug
-test -s android/app/build/outputs/apk/debug/app-debug.apk
-printf '%s\n' android/app/build/outputs/apk/debug/app-debug.apk
+case "${APK_BUILD_TYPE:-debug}" in
+    debug) task=assembleDebug; apk=android/app/build/outputs/apk/debug/app-debug.apk ;;
+    release) task=assembleRelease; apk=android/app/build/outputs/apk/release/app-release-unsigned.apk ;;
+    *) echo "Unsupported APK_BUILD_TYPE" >&2; exit 1 ;;
+esac
+"$gradle" --project-dir android --no-daemon "$@" ":app:$task"
+test -s "$apk"
+printf '%s\n' "$apk"

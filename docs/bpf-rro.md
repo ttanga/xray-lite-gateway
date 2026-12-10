@@ -1,17 +1,17 @@
 # Pixel Gateway BPF Resource Overlay
 
 Ported from ttanga/pixel6a-root, develop, scripts/lab/build-bpf-rro.sh.
-Module ID: pixel_gateway_bpf_rro; version 0.2. Target: Google Tethering, TetheringConfig.
+Module ID: pixel_gateway_bpf_rro; version 0.3. Target: Google Tethering, TetheringConfig.
 The static product RRO sets config_tether_enable_bpf_offload=false.
 No runtime scripts or NetworkStack restart.
 
 Build separately from the application:
 ```sh
 export ANDROID_HOME="$HOME/Library/Android/sdk"
-./scripts/build-bpf-rro.sh pixel-gateway-bpf-rro-v02.zip
+./scripts/build-bpf-rro.sh pixel-gateway-bpf-rro-v03.zip
 ```
-Requires Android platform android-37.0, build-tools 36.0.0, keytool and zip.
-The inherited builder generates a fresh overlay signing key per build; stable upgrade identity is not established. Keep a known-good ZIP. Do not reinstall a healthy module.
+Requires Android platform android-36, build-tools 36.0.0 and zip.
+Uses the same permanent signing keystore and environment variables as scripts/sign-apk.sh. Version 0.3 changes signing identity relative to the experimental 0.2 builds; migration requires device verification. Keep a known-good ZIP. Do not reinstall a healthy module.
 
 Install the ZIP manually in Magisk, then reboot only when connectivity interruption is acceptable.
 Verify in a root shell:

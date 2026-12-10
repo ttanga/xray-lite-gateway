@@ -16,7 +16,11 @@ fi
 
 export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
 
-INPUT="android/app/build/outputs/apk/debug/app-debug.apk"
+case "${APK_BUILD_TYPE:-debug}" in
+    debug) INPUT="android/app/build/outputs/apk/debug/app-debug.apk" ;;
+    release) INPUT="android/app/build/outputs/apk/release/app-release-unsigned.apk" ;;
+    *) echo "Unsupported APK_BUILD_TYPE" >&2; exit 1 ;;
+esac
 OUTPUT="build/xray-lite-gateway.apk"
 
 test -f "$ANDROID_KEYSTORE"

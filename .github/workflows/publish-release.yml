@@ -18,6 +18,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      APK_BUILD_TYPE: release
 
     steps:
       - uses: actions/checkout@v4
@@ -96,7 +98,7 @@ jobs:
           test -n "$ANDROID_KEY_PASSWORD"
           test -n "$ANDROID_KEY_ALIAS"
           scripts/sign-apk.sh
-          scripts/build-bpf-rro.sh build/pixel-gateway-bpf-rro-v02.zip
+          scripts/build-bpf-rro.sh build/pixel-gateway-bpf-rro-v03.zip
 
       - name: Upload signed APK
         uses: actions/upload-artifact@v4
@@ -104,7 +106,7 @@ jobs:
           name: xray-lite-gateway
           path: |
             build/xray-lite-gateway.apk
-            build/pixel-gateway-bpf-rro-v02.zip
+            build/pixel-gateway-bpf-rro-v03.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -114,8 +116,8 @@ jobs:
         run: |
           cd build
           sha256sum xray-lite-gateway.apk > xray-lite-gateway.apk.sha256
-          sha256sum pixel-gateway-bpf-rro-v02.zip > pixel-gateway-bpf-rro-v02.zip.sha256
-          gh release create "v$APP_VERSION" xray-lite-gateway.apk xray-lite-gateway.apk.sha256 pixel-gateway-bpf-rro-v02.zip pixel-gateway-bpf-rro-v02.zip.sha256 --target "$GITHUB_SHA" --title "v$APP_VERSION" --generate-notes --latest
+          sha256sum pixel-gateway-bpf-rro-v03.zip > pixel-gateway-bpf-rro-v03.zip.sha256
+          gh release create "v$APP_VERSION" xray-lite-gateway.apk xray-lite-gateway.apk.sha256 pixel-gateway-bpf-rro-v03.zip pixel-gateway-bpf-rro-v03.zip.sha256 --target "$GITHUB_SHA" --title "v$APP_VERSION" --generate-notes --latest
       - name: Remove signing key
         if: always()
         run: rm -f "$RUNNER_TEMP/signing.jks"
