@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
-SDK="${ANDROID_HOME:?Set ANDROID_HOME}"
+valid_sdk() {
+    [ -x "$1/build-tools/36.0.0/aapt2" ] &&
+    [ -f "$1/platforms/android-36/android.jar" ]
+}
+SDK=""
+for candidate in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Library/Android/sdk" /Applications/Unity/Hub/Editor/*/PlaybackEngines/AndroidPlayer/SDK; do
+    if [ -n "$candidate" ] && valid_sdk "$candidate"; then
+        SDK="$candidate"
+        break
+    fi
+done
+if [ -z "$SDK" ]; then
+    echo "Android SDK with platform 36 and build-tools 36.0.0 not found. Set ANDROID_HOME." >&2
+    exit 1
+fi
+echo "Android SDK: $SDK"
 TOOLS="$SDK/build-tools/36.0.0"
 JAR="$SDK/platforms/android-36/android.jar"
 OUT="${1:-$PWD/pixel-gateway-bpf-rro.zip}"
