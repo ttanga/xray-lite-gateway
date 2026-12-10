@@ -321,6 +321,7 @@ private fun UpdateDot() {
         modifier = Modifier.size(9.dp).semantics { contentDescription = "Update available" }) {}
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSONObject?, (ScreenState) -> Unit) -> Unit) {
     var addMenu by remember { mutableStateOf(false) }
@@ -486,10 +487,16 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                 if (chain == activeChain) green else MaterialTheme.colorScheme.outlineVariant)) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(chain, style = MaterialTheme.typography.titleMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         chains.optJSONArray(chain).strings().forEachIndexed { index, member ->
-                            if (index > 0) Text("→")
-                            Text(member, color = if (chain == status.optString("running_chain") && member == running && status.optString("state") == "running") green else MaterialTheme.colorScheme.onSurface)
+                            Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (index > 0) Text("→")
+                                Text(member, color = if (chain == status.optString("running_chain") && member == running && status.optString("state") == "running") green else MaterialTheme.colorScheme.onSurface)
+                            }
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
