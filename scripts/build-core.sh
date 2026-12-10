@@ -6,7 +6,7 @@ revision=$(git rev-parse --short=12 HEAD 2>/dev/null || true)
 if [ -n "$revision" ] && [ -n "$(git status --porcelain)" ]; then
     revision="$revision.dirty"
 fi
-version=0.2.0-dev
+version=${APP_VERSION:-0.2.0-dev}
 if [ -n "$revision" ]; then
     version="$version+$revision"
 fi

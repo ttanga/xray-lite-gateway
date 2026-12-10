@@ -12,8 +12,8 @@ android {
         applicationId 'org.xraylite.gateway'
         minSdk 28
         targetSdk 36
-        versionCode 3
-        versionName '0.2.0-dev'
+        versionCode (System.getenv('APP_VERSION_CODE') ?: '3').toInteger()
+        versionName (System.getenv('APP_VERSION') ?: '0.2.0-dev')
     }
 
     buildFeatures {

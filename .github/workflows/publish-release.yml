@@ -1,0 +1,109 @@
+name: Build & Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.3.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate release version
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$ ]]
+          IFS=. read -r major minor patch <<< "$VERSION"
+          code=$((major*1000000+minor*10000+patch*100))
+          test "$code" -gt 3 && test "$code" -le 2100000000
+          git fetch --tags
+          if git rev-parse --verify "refs/tags/v$VERSION" >/dev/null 2>&1; then exit 1; fi
+          latest=$(gh release list --limit 1 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[0].tagName // ""')
+          if [[ -n "$latest" ]]; then
+            [[ "$latest" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]
+            old=$((10#${BASH_REMATCH[1]}*1000000+10#${BASH_REMATCH[2]}*10000+10#${BASH_REMATCH[3]}*100))
+            test "$code" -gt "$old"
+          fi
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "APP_VERSION_CODE=$code" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.5.0'
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Test Go Controller
+        run: scripts/test-core.sh
+
+      - name: Build Android APK
+        run: scripts/build-apk.sh
+
+      - name: Restore signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          umask 077
+          test -n "$KEYSTORE_BASE64"
+          printf '%s' "$KEYSTORE_BASE64" |
+            base64 --decode > "$RUNNER_TEMP/signing.jks"
+
+      - name: Sign and verify APK
+        env:
+          ANDROID_KEYSTORE: ${{ runner.temp }}/signing.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          test -n "$ANDROID_KEYSTORE_PASSWORD"
+          test -n "$ANDROID_KEY_PASSWORD"
+          test -n "$ANDROID_KEY_ALIAS"
+          scripts/sign-apk.sh
+
+      - name: Upload signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: xray-lite-gateway
+          path: build/xray-lite-gateway.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd build
+          sha256sum xray-lite-gateway.apk > xray-lite-gateway.apk.sha256
+          gh release create "v$APP_VERSION" xray-lite-gateway.apk xray-lite-gateway.apk.sha256 --target "$GITHUB_SHA" --title "v$APP_VERSION" --generate-notes --latest
+      - name: Remove signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/signing.jks"

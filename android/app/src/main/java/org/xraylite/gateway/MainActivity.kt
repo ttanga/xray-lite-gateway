@@ -186,8 +186,8 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
     ModalNavigationDrawer(drawerState = drawer, drawerContent = {
         ModalDrawerSheet(modifier = Modifier.width((androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp * 0.55f).dp)) {
             Spacer(Modifier.height(24.dp))
-            for (item in listOf("Diagnostics", "Statistics", "About")) {
-                NavigationDrawerItem(label = { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { Text(item); if (item == "About" && updatesAvailable) UpdateDot() } }, selected = page == item, onClick = { page = item; scope.launch { drawer.close() } })
+            for (item in listOf("Diagnostics", "Statistics", "Updates", "About")) {
+                NavigationDrawerItem(label = { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { Text(item); if (item == "Updates" && updatesAvailable) UpdateDot() } }, selected = page == item, onClick = { page = item; scope.launch { drawer.close() } })
             }
         }
     }) {
@@ -400,17 +400,8 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                     }
 
                 }
-                "About" -> {
-                    val context = LocalContext.current
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        androidx.compose.foundation.Image(
-                            painter = androidx.compose.ui.res.painterResource(R.drawable.ic_gateway),
-                            contentDescription = null, modifier = Modifier.size(56.dp))
-                        Text("Xray Lite Gateway", style = MaterialTheme.typography.headlineSmall)
-                    }
-                    Text("App: " + (context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "Unknown"))
-                    Text("Gateway Core: ${status?.optString("gateway_version").orEmpty().ifBlank { "Unknown" }}")
-                    Text("Xray Core: ${status?.optString("xray_version").orEmpty().ifBlank { "Unknown" }}")
+                "Updates" -> {
+                    ReleaseUpdates()
                     HorizontalDivider()
                     Text("Component updates", style = MaterialTheme.typography.titleLarge)
                     if (updatesAvailable) {
@@ -419,7 +410,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                             Text("Bundled component update available")
                         }
                         Button(onClick = { confirmation = Action.UPDATE }, enabled = !busy,
-                            modifier = Modifier.fillMaxWidth()) { Text("Install updates") }
+                            modifier = Modifier.fillMaxWidth()) { Text("Install component updates") }
                     } else if (installed) {
                         Text("Installed components match this APK.")
                     } else {
@@ -431,9 +422,22 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                         }
                     }
                     OutlinedButton(onClick = { run(Action.STATUS) }, enabled = !busy && root.hasToken(),
-                        modifier = Modifier.fillMaxWidth()) { Text("Check for updates") }
+                        modifier = Modifier.fillMaxWidth()) { Text("Check component versions") }
                     Text("Checks the components bundled in this APK, not online releases.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                "About" -> {
+                    val context = LocalContext.current
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        androidx.compose.foundation.Image(
+                            painter = androidx.compose.ui.res.painterResource(R.drawable.ic_gateway),
+                            contentDescription = null, modifier = Modifier.size(56.dp))
+                        Text("Xray Lite Gateway", style = MaterialTheme.typography.headlineSmall)
+                    }
+                    Text("App: " + (context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "Unknown"))
+                    Text("Gateway Core: ${status?.optString("gateway_version").orEmpty().ifBlank { "Unknown" }}")
+                    Text("Xray Core: ${status?.optString("xray_version").orEmpty().ifBlank { "Unknown" }}")
+
                 }
             }
         }
