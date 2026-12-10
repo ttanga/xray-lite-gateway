@@ -2,7 +2,7 @@
 set -euo pipefail
 SDK="${ANDROID_HOME:?Set ANDROID_HOME}"
 TOOLS="$SDK/build-tools/36.0.0"
-JAR="$SDK/platforms/${BPF_ANDROID_PLATFORM:-android-36}/android.jar"
+JAR="$SDK/platforms/android-37.0/android.jar"
 OUT="${1:-$PWD/pixel-gateway-bpf-rro.zip}"
 case "$OUT" in /*) ;; *) OUT="$PWD/$OUT";; esac
 [ ! -e "$OUT" ] || { echo "Output already exists" >&2; exit 1; }
@@ -25,13 +25,9 @@ cat > "$W/res/values/bools.xml" <<'EOF'
 EOF
 "$TOOLS/aapt2" compile --dir "$W/res" -o "$W/resources.zip"
 "$TOOLS/aapt2" link -I "$JAR" --manifest "$W/AndroidManifest.xml" --no-resource-deduping --no-resource-removal --auto-add-overlay -o "$W/unsigned.apk" "$W/resources.zip"
-if [ -z "${ANDROID_KEYSTORE:-}" ]; then
-    echo "Set ANDROID_KEYSTORE, ANDROID_KEY_ALIAS, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_PASSWORD" >&2
-    exit 1
-fi
-export ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_PASSWORD
+keytool -genkeypair -keystore "$W/key.jks" -storepass android -keypass android -alias overlay -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Pixel Gateway Local Overlay"
 "$TOOLS/zipalign" -f 4 "$W/unsigned.apk" "$W/aligned.apk"
-"$TOOLS/apksigner" sign --v4-signing-enabled false --ks "$ANDROID_KEYSTORE" --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD --out "$W/module/system/product/overlay/PixelGatewayBpf.apk" "$W/aligned.apk"
+"$TOOLS/apksigner" sign --v4-signing-enabled false --ks "$W/key.jks" --ks-pass pass:android --key-pass pass:android --out "$W/module/system/product/overlay/PixelGatewayBpf.apk" "$W/aligned.apk"
 "$TOOLS/apksigner" verify "$W/module/system/product/overlay/PixelGatewayBpf.apk"
 cat > "$W/module/module.prop" <<'EOF'
 id=pixel_gateway_bpf_rro
