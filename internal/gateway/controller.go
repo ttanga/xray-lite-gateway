@@ -80,7 +80,6 @@ type controller struct {
 	lowLatencyError         string
 	chain                   *chainRun
 	health                  *healthCheck
-	probeChild              *child
 	failoverEvents          []failoverEvent
 }
 
@@ -166,30 +165,27 @@ func (c *controller) network() (*plan, error) {
 
 func (c *controller) config(port int) (string, []byte, error) {
 	var name string
-	var profile Profile
-	socket := ""
-	if chain := c.chain; chain != nil && chain.active >= 0 {
-		name, profile = chain.names[chain.active], chain.profiles[chain.active]
-		socket = filepath.Join(c.run, trafficHealthSocket)
+	var cfg []byte
+	if c.chain != nil {
+		cfg = renderChainXray(c.chain.profiles, port, c.run)
 	} else {
 		profiles, err := c.profiles()
 		if err != nil {
 			return "", nil, err
 		}
-		name = profiles.Active
 		if profiles.ActiveChain != "" {
-			name = profiles.Chains[profiles.ActiveChain][0]
-			socket = filepath.Join(c.run, trafficHealthSocket)
+			cfg = renderChainXray(newChainRun(profiles).profiles, port, c.run)
+		} else {
+			name = profiles.Active
+			if name == "" {
+				return "", nil, errors.New("import and select a VPN profile")
+			}
+			cfg = renderXray(profiles.Entries[name], port)
 		}
-		profile = profiles.Entries[name]
-	}
-	if name == "" {
-		return "", nil, errors.New("import and select a VPN profile")
 	}
 	if err := private(c.xray, 0700); err != nil {
 		return "", nil, errors.New("missing or unsafe ARM64 Xray executable")
 	}
-	cfg := renderXrayWithProbe(profile, port, socket)
 	if err := testXray(c.xray, cfg); err != nil {
 		return "", nil, err
 	}
@@ -212,7 +208,7 @@ func (c *controller) prepare(s Settings, saved *plan, ownedPID int) (plan, error
 }
 
 func (c *controller) inspectPlan(p plan, owned bool, ownedPID int) error {
-	if err := checkConflicts(c.xray, ownedPID, c.probePID()); err != nil {
+	if err := checkConflicts(c.xray, ownedPID); err != nil {
 		return err
 	}
 	if _, _, err := p.routes(owned); err != nil {
@@ -294,15 +290,15 @@ func (c *controller) start() error {
 			c.chain = newChainRun(profiles)
 		}
 	}
-	if chain := c.chain; chain != nil {
-		if chain.stopTraffic {
-			if err := c.stop(false); err != nil {
-				return err
-			}
-			chain.stopTraffic = false
-		}
-		if chain.active < 0 {
-			return c.quiesceCapture(&p)
+	chain := c.chain
+	if chain != nil && c.pid() == 0 {
+		c.cancelHealthCheck()
+		chain.resetHealth()
+	}
+	if chain != nil && (chain.active < 0 || chain.active != chain.applied) {
+		c.runningProfile = ""
+		if err := c.quiesceCapture(&p); err != nil {
+			return err
 		}
 	}
 	var cfg []byte
@@ -331,11 +327,14 @@ func (c *controller) start() error {
 		return errors.Join(err, c.quiesceCapture(&p))
 	}
 	if c.pid() == 0 {
-		socket := ""
-		if c.chain != nil {
-			socket = filepath.Join(c.run, trafficHealthSocket)
+		var sockets []string
+		if chain != nil {
+			sockets = append(sockets, filepath.Join(c.run, routeSocket))
+			for i := range chain.profiles {
+				sockets = append(sockets, probeSocket(c.run, i))
+			}
 		}
-		c.child, err = c.startXray(cfg, socket)
+		c.child, err = c.startXray(cfg, sockets)
 		if err != nil {
 			return err
 		}
@@ -345,8 +344,23 @@ func (c *controller) start() error {
 	if err := c.waitListeners(p.Port); err != nil {
 		return errors.Join(err, c.stop(false))
 	}
+	if chain != nil {
+		if chain.active != chain.applied {
+			if err := c.applyChainRoute(); err != nil {
+				chain.applied = unknownRoute
+				return err
+			}
+			chain.applied = chain.active
+		}
+		if chain.active < 0 {
+			return nil
+		}
+	}
 	if err := f[3].apply(false, false); err != nil {
-		return err
+		return errors.Join(err, c.quiesceCapture(&p))
+	}
+	if chain != nil {
+		c.runningProfile = chain.names[chain.active]
 	}
 	if s.LowLatency {
 		c.lowLatencyError = errorText(c.enableLowLatency())
@@ -401,7 +415,7 @@ func (c *controller) stop(clean bool) error {
 		return errors.Join(err, c.child.stop(3*time.Second))
 	}
 	if p != nil {
-		err = guards(*p)
+		err = errors.Join(guards(*p), p.firewall()[3].apply(true, false))
 	}
 	if err := errors.Join(err, c.child.stop(3*time.Second)); err != nil {
 		return err
@@ -415,9 +429,6 @@ func (c *controller) stop(clean bool) error {
 		return nil
 	}
 	f := p.firewall()
-	if err := f[3].apply(true, false); err != nil {
-		return err
-	}
 	if err := p.setRoutes(false); err != nil {
 		return err
 	}
@@ -512,10 +523,16 @@ func (c *controller) report() status {
 			_, s.Listeners, _ = listenerState(p.Port)
 		}
 	}
+	protected := s.PID != 0 && s.GuardIPv4 && s.GuardIPv6 && s.ListenerGuard && s.PolicyRouting && s.Listeners
+	routeReady := c.chain == nil || (c.chain.active >= 0 && c.chain.active == c.chain.applied)
 	switch {
-	case s.PID != 0 && s.GuardIPv4 && s.GuardIPv6 && s.ListenerGuard && s.Capture && s.PolicyRouting && s.Listeners:
+	case protected && s.Capture && routeReady:
 		if s.State == "stopped" {
 			s.State = "running"
+		}
+	case protected && !s.Capture && c.chain != nil && c.chain.active < 0 && c.chain.applied == c.chain.active:
+		if s.State == "stopped" {
+			s.State = "waiting_vpn"
 		}
 	case s.PID != 0 || s.Capture || s.ListenerGuard || s.PolicyRouting || (p != nil && (!s.GuardIPv4 || !s.GuardIPv6)):
 		if s.Message == "" {
@@ -532,8 +549,9 @@ func (c *controller) report() status {
 		s.State = "waiting_network"
 	} else if c.desired && s.Recovering {
 		s.State = "recovering"
-	} else if c.desired && c.chain != nil && c.chain.active < 0 && s.State == "stopped" {
-		s.State = "waiting_vpn"
+	}
+	if c.chain != nil && s.State != "running" {
+		s.RunningProfile = ""
 	}
 	if mode, err := wifiMode(); err != nil {
 		s.LowLatency = "unknown"

@@ -241,7 +241,8 @@ func (c *controller) execute(req request) (status, bool) {
 			}
 		}
 	case "stop", "cleanup":
-		err = errors.Join(c.setDesired(false), c.resetChain(), c.stop(req.Action == "cleanup"))
+		c.resetChain()
+		err = errors.Join(c.setDesired(false), c.stop(req.Action == "cleanup"))
 	case "shutdown", "_maintenance":
 		if req.Action == "shutdown" {
 			err = c.pause()
@@ -249,7 +250,8 @@ func (c *controller) execute(req request) (status, bool) {
 		if err == nil {
 			c.suspended = true
 			c.clearRetry()
-			err = errors.Join(c.resetChain(), c.stop(false))
+			c.resetChain()
+			err = c.stop(false)
 		}
 	case "crash-xray":
 		err = c.crashXray()

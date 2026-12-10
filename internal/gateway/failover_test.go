@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,7 +19,7 @@ func TestChainLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = c.resetChain()
+		c.resetChain()
 		_ = c.child.stop(time.Second)
 	})
 	profile, err := importVLESS(dummyLink + "?security=tls")
@@ -30,6 +31,7 @@ func TestChainLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	stubChainLAN(t, &c)
+	mismatchRoute := stubChainRouting(t, &c)
 	token := strings.Repeat("a", 64)
 	api := localAPI(token, func(_ context.Context, req request) (status, bool) {
 		result, _ := c.execute(req)
@@ -66,8 +68,15 @@ func TestChainLifecycle(t *testing.T) {
 	assertTraffic(s, "primary")
 	s = post("restart", "", true)
 	assertTraffic(s, "")
-	if s.State != "waiting_vpn" || s.RunningChain != "home" || s.SelectionPending {
+	if s.State != "waiting_vpn" || s.RunningChain != "home" || s.SelectionPending || s.PID == 0 {
 		t.Fatalf("chain did not begin behind the guards: %+v", s)
+	}
+	chainChild := c.child
+	assertChild := func() {
+		t.Helper()
+		if c.child != chainChild || c.pid() == 0 {
+			t.Fatal("a route transition replaced or stopped Xray")
+		}
 	}
 
 	now := time.Now()
@@ -80,7 +89,7 @@ func TestChainLifecycle(t *testing.T) {
 		if !ready || c.chain.names[index] != profile || active != traffic {
 			t.Fatalf("unexpected probe: profile=%s active=%t ready=%t", c.chain.names[index], active, ready)
 		}
-		check := &healthCheck{index: index, active: active, traffic: c.child, cancel: func() {}}
+		check := &healthCheck{index: index, active: active, child: c.child, cancel: func() {}}
 		c.health = check
 		c.finishHealthCheck(now, check, healthy)
 		return c.report()
@@ -92,17 +101,24 @@ func TestChainLifecycle(t *testing.T) {
 	assertTraffic(probe("primary", true, false), "")
 	assertTraffic(probe("backup", false, true), "backup")
 	assertTraffic(probe("backup", true, true), "backup")
-	backup := c.child
 	assertTraffic(probe("primary", false, true), "backup")
-	if c.child != backup {
-		t.Fatal("checking the primary replaced the working backup")
-	}
+	assertChild()
 	assertTraffic(probe("backup", true, true), "backup")
 	assertTraffic(probe("primary", false, false), "backup")
 	assertTraffic(probe("backup", true, true), "backup")
 	assertTraffic(probe("primary", false, true), "backup")
 	assertTraffic(probe("backup", true, true), "backup")
-	assertTraffic(probe("primary", false, true), "primary")
+	*mismatchRoute = true
+	s = probe("primary", false, true)
+	assertTraffic(s, "")
+	if s.State != "recovering" || c.retryAt.IsZero() || c.chain.applied != unknownRoute {
+		t.Fatalf("unconfirmed route did not fail closed: %+v", s)
+	}
+	assertChild()
+	*mismatchRoute = false
+	c.maintain(c.retryAt, false, s)
+	assertTraffic(c.report(), "primary")
+	assertChild()
 
 	if err := c.crashXray(); err != nil {
 		t.Fatal(err)
@@ -112,29 +128,37 @@ func TestChainLifecycle(t *testing.T) {
 		t.Fatal("watchdog did not schedule recovery after the traffic process exited")
 	}
 	c.maintain(c.retryAt, false, c.report())
-	assertTraffic(c.report(), "primary")
+	s = c.report()
+	assertTraffic(s, "")
+	if c.child == chainChild || s.PID == 0 || s.State != "waiting_vpn" {
+		t.Fatalf("watchdog recovery must check the new process before reopening capture: %+v", s)
+	}
+	chainChild = c.child
+	assertTraffic(probe("primary", false, true), "primary")
 
 	for range failureLimit {
 		probe("primary", true, false)
 	}
 	s = probe("backup", false, false)
 	assertTraffic(s, "")
+	assertChild()
 	if s.State != "waiting_vpn" {
 		t.Fatalf("exhausted chain did not wait for VPN: %+v", s)
 	}
 	assertTraffic(probe("primary", false, false), "")
 	assertTraffic(probe("backup", false, true), "backup")
+	assertChild()
 	assertTraffic(probe("backup", true, true), "backup")
 	c.startHealthCheck(now)
 	pending := c.health
-	if pending == nil || c.probePID() == 0 {
-		t.Fatal("expected a running candidate probe")
+	if pending == nil || pending.child != chainChild {
+		t.Fatal("expected a candidate probe through the traffic process")
 	}
 	s = post("stop", "", true)
 	assertTraffic(s, "")
 	c.finishHealthCheck(now, pending, true)
 	c.startHealthCheck(now.Add(time.Minute))
-	if c.desired || c.chain != nil || c.pid() != 0 || c.probePID() != 0 || c.health != nil {
+	if c.desired || c.chain != nil || c.pid() != 0 || c.health != nil {
 		t.Fatal("Stop allowed a delayed probe to restore the VPN")
 	}
 	var reasons []string
@@ -144,9 +168,45 @@ func TestChainLifecycle(t *testing.T) {
 			t.Fatalf("missing transition details: %+v", event)
 		}
 	}
-	if want := []string{"started", "profile_failed", "failover", "failback", "profile_failed", "exhausted", "restored"}; !slices.Equal(reasons, want) {
+	if want := []string{"started", "profile_failed", "failover", "failback", "started", "profile_failed", "exhausted", "restored"}; !slices.Equal(reasons, want) {
 		t.Fatalf("events %v, want %v", reasons, want)
 	}
+}
+
+func stubChainRouting(t *testing.T, c *controller) *bool {
+	t.Helper()
+	run := runXrayAPI
+	t.Cleanup(func() { runXrayAPI = run })
+	mismatch := false
+	var rules []xrayRule
+	runXrayAPI = func(_ context.Context, _ string, data []byte, args ...string) ([]byte, error) {
+		if s := c.report(); !s.GuardIPv4 || !s.GuardIPv6 || s.Capture {
+			t.Fatalf("route update must run behind both guards with capture off: %+v", s)
+		}
+		switch args[0] {
+		case "adrules":
+			var update struct {
+				Routing struct {
+					Rules []xrayRule `json:"rules"`
+				} `json:"routing"`
+			}
+			err := json.Unmarshal(data, &update)
+			rules = update.Routing.Rules
+			return nil, err
+		case "lsrules":
+			var readback []map[string]string
+			for _, rule := range rules {
+				readback = append(readback, map[string]string{"ruleTag": rule.RuleTag, "tag": rule.OutboundTag})
+			}
+			if mismatch {
+				readback[len(readback)-1]["tag"] = "unexpected"
+			}
+			return json.Marshal(map[string]any{"rules": readback})
+		default:
+			return nil, errors.New("unexpected Xray API command")
+		}
+	}
+	return &mismatch
 }
 
 func stubChainLAN(t *testing.T, c *controller) {

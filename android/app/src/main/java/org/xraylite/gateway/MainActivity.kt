@@ -222,7 +222,7 @@ private fun GatewayScreen(root: RootClient) {
                                     style = MaterialTheme.typography.labelLarge)
                                 Text(activeChain.ifBlank { active }.ifBlank { "None" }, style = MaterialTheme.typography.titleLarge)
                                 if (activeChain.isNotBlank() || runningChain.isNotBlank() || selectionPending) {
-                                    Text("Traffic profile: ${actual.takeIf { running && it.isNotBlank() } ?: "None"}")
+                                    Text("Profile for new connections: ${actual.takeIf { running && it.isNotBlank() } ?: "None"}")
                                     if (runningChain.isNotBlank() && runningChain != activeChain) {
                                         Text("Applied chain: $runningChain")
                                     }

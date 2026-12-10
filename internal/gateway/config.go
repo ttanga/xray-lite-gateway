@@ -196,18 +196,15 @@ func importVLESS(link string) (Profile, error) {
 	return p, p.validate()
 }
 
-func renderXray(p Profile, port int) []byte {
-	return renderXrayWithProbe(p, port, "")
-}
+type xrayObject = map[string]any
 
-func renderXrayWithProbe(p Profile, port int, socket string) []byte {
-	type object = map[string]any
-	stream := object{"network": "tcp", "security": p.Security}
+func vlessOutbound(p Profile, tag string) xrayObject {
+	stream := xrayObject{"network": "tcp", "security": p.Security}
 	if p.Security == "reality" {
-		stream["realitySettings"] = object{"serverName": p.SNI, "fingerprint": p.Fingerprint,
+		stream["realitySettings"] = xrayObject{"serverName": p.SNI, "fingerprint": p.Fingerprint,
 			"password": p.PublicKey, "shortId": p.ShortID}
 	} else {
-		tls := object{"serverName": p.SNI}
+		tls := xrayObject{"serverName": p.SNI}
 		if p.Fingerprint != "" {
 			tls["fingerprint"] = p.Fingerprint
 		}
@@ -216,23 +213,27 @@ func renderXrayWithProbe(p Profile, port int, socket string) []byte {
 		}
 		stream["tlsSettings"] = tls
 	}
-	var inbounds []object
-	if port != 0 {
-		inbounds = append(inbounds, object{"tag": "lan", "listen": "127.0.0.1", "port": port, "protocol": "dokodemo-door",
-			"settings":       object{"network": "tcp,udp", "followRedirect": true},
-			"streamSettings": object{"sockopt": object{"tproxy": "tproxy"}}})
+	return xrayObject{"tag": tag, "protocol": "vless", "streamSettings": stream,
+		"settings": xrayObject{"vnext": []xrayObject{{"address": p.Server, "port": p.Port,
+			"users": []xrayObject{{"id": p.ID, "encryption": "none", "flow": p.Flow}}}}}}
+}
+
+func lanInbound(port int) xrayObject {
+	return xrayObject{"tag": "lan", "listen": "127.0.0.1", "port": port, "protocol": "dokodemo-door",
+		"settings":       xrayObject{"network": "tcp,udp", "followRedirect": true},
+		"streamSettings": xrayObject{"sockopt": xrayObject{"tproxy": "tproxy"}}}
+}
+
+func xrayConfig(inbounds, outbounds []xrayObject) xrayObject {
+	return xrayObject{
+		"log":       xrayObject{"access": "none", "error": "none", "loglevel": "none"},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
 	}
-	if socket != "" {
-		inbounds = append(inbounds, object{"tag": "health", "listen": socket + ",0600",
-			"protocol": "http", "settings": object{}})
-	}
-	data, _ := json.Marshal(object{
-		"log":      object{"access": "none", "error": "none", "loglevel": "none"},
-		"inbounds": inbounds,
-		"outbounds": []object{{"tag": "vpn", "protocol": "vless", "streamSettings": stream,
-			"settings": object{"vnext": []object{{"address": p.Server, "port": p.Port,
-				"users": []object{{"id": p.ID, "encryption": "none", "flow": p.Flow}}}}}}},
-	})
+}
+
+func renderXray(p Profile, port int) []byte {
+	data, _ := json.Marshal(xrayConfig([]xrayObject{lanInbound(port)}, []xrayObject{vlessOutbound(p, "vpn")}))
 	return data
 }
 

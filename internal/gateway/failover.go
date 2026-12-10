@@ -25,9 +25,7 @@ const (
 	recoveryLimit  = 2
 	eventLimit     = 24
 
-	healthURL           = "https://www.gstatic.com/generate_204"
-	trafficHealthSocket = "traffic-health.sock"
-	probeHealthSocket   = "candidate-health.sock"
+	healthURL = "https://www.gstatic.com/generate_204"
 )
 
 func (p Profiles) validateChain(name string, members []string) error {
@@ -94,6 +92,7 @@ type chainRun struct {
 	names       []string
 	profiles    []Profile
 	active      int
+	applied     int
 	lost        int
 	failures    int
 	successes   []int
@@ -101,19 +100,25 @@ type chainRun struct {
 	left        int
 	priorityDue bool
 	exhausted   bool
-	stopTraffic bool
 	nextAt      time.Time
 	transition  string
 }
 
 func newChainRun(p Profiles) *chainRun {
 	names := p.Chains[p.ActiveChain]
-	chain := &chainRun{name: p.ActiveChain, names: slices.Clone(names), active: -1, lost: -1,
-		left: len(names), successes: make([]int, len(names)), stopTraffic: true}
+	chain := &chainRun{name: p.ActiveChain, names: slices.Clone(names), successes: make([]int, len(names))}
 	for _, name := range names {
 		chain.profiles = append(chain.profiles, p.Entries[name])
 	}
+	chain.resetHealth()
 	return chain
+}
+
+func (chain *chainRun) resetHealth() {
+	// A new process always starts blocked and must pass fresh checks.
+	*chain = chainRun{name: chain.name, names: chain.names, profiles: chain.profiles,
+		active: -1, applied: -1, lost: -1, left: len(chain.names), successes: chain.successes}
+	clear(chain.successes)
 }
 
 func (chain *chainRun) nextProbe(now time.Time) (index int, traffic, ready bool) {
@@ -161,7 +166,6 @@ func (c *controller) applyProbe(now time.Time, index int, traffic, healthy bool)
 		}
 		c.recordFailover(now, chain.names[index], "profile_failed")
 		chain.active, chain.lost, chain.nextAt = -1, index, now
-		chain.stopTraffic = true
 		chain.cursor, chain.left = (index+1)%len(chain.names), len(chain.names)-1
 		clear(chain.successes)
 		if chain.left == 0 {
@@ -179,7 +183,6 @@ func (c *controller) applyProbe(now time.Time, index int, traffic, healthy bool)
 			return false
 		}
 		chain.activate(now, index, "failback")
-		chain.stopTraffic = true
 		return true
 	}
 	if healthy {
@@ -208,95 +211,42 @@ func (c *controller) exhaustChain(now time.Time) {
 }
 
 type healthCheck struct {
-	index   int
-	active  bool
-	traffic *child
-	cancel  context.CancelFunc
-	result  chan bool
+	index  int
+	active bool
+	child  *child
+	cancel context.CancelFunc
+	result chan bool
 }
 
-func (c *controller) startXray(config []byte, socket string) (*child, error) {
-	// The Controller holds its process lock and only reuses this role's socket
-	// after its old child is gone. SIGKILL can leave a filesystem socket behind.
-	if socket != "" {
-		info, err := os.Lstat(socket)
-		switch {
-		case err == nil && info.Mode()&os.ModeSocket != 0:
-			if err := os.Remove(socket); err != nil {
-				return nil, errors.New("cannot remove stale Xray health socket")
-			}
-		case !errors.Is(err, fs.ErrNotExist):
-			return nil, errors.New("unsafe Xray health socket")
-		}
-	}
-	child, err := startChild(xrayCommand(context.Background(), c.xray, config, "run", "-config", "stdin:"))
-	if err != nil {
-		return nil, errors.New("cannot start Xray")
-	}
-	return child, nil
-}
-
-func (c *controller) probePID() int {
-	if c.probeChild.running() {
-		return c.probeChild.process.Pid
-	}
-	return 0
-}
-
-func (c *controller) stopProbe() error {
-	if err := c.probeChild.stop(time.Second); err != nil {
-		return err
-	}
-	c.probeChild = nil
-	return nil
-}
-
-func (c *controller) resetChain() error {
-	c.chain = nil
+func (c *controller) cancelHealthCheck() {
 	if c.health != nil {
 		c.health.cancel()
 		c.health = nil
 	}
-	return c.stopProbe()
 }
 
-func (c *controller) startHealthCheck(now time.Time) bool {
-	if c.health != nil {
-		return false
-	}
-	if c.probeChild != nil && c.stopProbe() != nil {
-		return false
-	}
-	if !c.desired || c.suspended || c.guardPending || c.chain == nil ||
-		c.waitingNetwork || !c.retryAt.IsZero() || (c.chain.active >= 0 && c.pid() == 0) {
-		return false
+func (c *controller) resetChain() {
+	c.cancelHealthCheck()
+	c.chain = nil
+}
+
+func (c *controller) startHealthCheck(now time.Time) {
+	if c.health != nil || !c.desired || c.suspended || c.guardPending || c.chain == nil ||
+		c.waitingNetwork || !c.retryAt.IsZero() || c.pid() == 0 {
+		return
 	}
 	index, active, ready := c.chain.nextProbe(now)
 	if !ready {
-		return false
+		return
 	}
-	socket := filepath.Join(c.run, trafficHealthSocket)
-	if !active {
-		socket = filepath.Join(c.run, probeHealthSocket)
-		cfg := renderXrayWithProbe(c.chain.profiles[index], 0, socket)
-		var err error
-		if private(c.xray, 0700) == nil {
-			c.probeChild, err = c.startXray(cfg, socket)
-		}
-		if err != nil || c.probeChild == nil {
-			exhausted := c.chain.exhausted
-			c.applyProbe(now, index, false, false)
-			return !exhausted && c.chain.exhausted
-		}
-	}
+	socket := probeSocket(c.run, index)
 	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
-	check := &healthCheck{index: index, active: active, traffic: c.child, cancel: cancel, result: make(chan bool, 1)}
+	check := &healthCheck{index: index, active: active, child: c.child, cancel: cancel, result: make(chan bool, 1)}
 	c.health = check
 	go func() {
 		defer cancel()
 		check.result <- probeHTTPS(ctx, socket, healthURL, healthRoots())
 	}()
-	return false
 }
 
 func (c *controller) finishHealthCheck(now time.Time, check *healthCheck, healthy bool) bool {
@@ -305,8 +255,7 @@ func (c *controller) finishHealthCheck(now time.Time, check *healthCheck, health
 	}
 	check.cancel()
 	c.health = nil
-	if c.stopProbe() != nil || c.waitingNetwork || !c.retryAt.IsZero() ||
-		check.traffic != c.child || (check.traffic != nil && !check.traffic.running()) {
+	if c.waitingNetwork || !c.retryAt.IsZero() || check.child != c.child || !check.child.running() {
 		return false
 	}
 	exhausted := c.chain.exhausted

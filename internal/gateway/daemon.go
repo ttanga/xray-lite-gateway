@@ -202,7 +202,7 @@ func controllerLoop(c *controller, queue <-chan operation, ticks <-chan time.Tim
 			}
 			lastRetry, lastFailure := c.retryAt, c.failure
 			changed := c.maintain(now, sample, snapshot)
-			changed = c.startHealthCheck(now) || changed
+			c.startHealthCheck(now)
 			if changed || lastRetry != c.retryAt || lastFailure != c.failure || snapshot.PID != c.pid() {
 				snapshot = c.report()
 			}

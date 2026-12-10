@@ -146,7 +146,8 @@ func canMovePlan(old, next plan) error {
 func (c *controller) attemptStart(now time.Time) error {
 	var err error
 	if c.restartPending {
-		err = errors.Join(c.resetChain(), c.stop(false))
+		c.resetChain()
+		err = c.stop(false)
 		c.restartPending = err != nil
 	}
 	if err == nil {
@@ -221,9 +222,6 @@ func (c *controller) maintain(now time.Time, sample bool, previous status) bool 
 		return false
 	}
 	if c.pid() == 0 {
-		if c.chain != nil && c.chain.active < 0 && c.child == nil && !sample {
-			return false
-		}
 		if c.child != nil {
 			c.scheduleRetry(now, errors.New(c.child.exitMessage()))
 		} else {
@@ -246,8 +244,9 @@ func (c *controller) maintain(now time.Time, sample bool, previous status) bool 
 		return true
 	}
 	current, err := observe(s.LAN)
+	wantCapture := c.chain == nil || c.chain.active >= 0
 	if err == nil && saved != nil && reflect.DeepEqual(current, *saved) &&
-		previous.PID != 0 && previous.GuardIPv4 && previous.GuardIPv6 && previous.Capture &&
+		previous.PID != 0 && previous.GuardIPv4 && previous.GuardIPv6 && previous.Capture == wantCapture &&
 		previous.ListenerGuard && previous.PolicyRouting && previous.Listeners && current.verifyRoute() == nil {
 		return false
 	}
