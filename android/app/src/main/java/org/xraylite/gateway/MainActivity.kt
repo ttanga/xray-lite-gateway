@@ -1,6 +1,8 @@
 package org.xraylite.gateway
 
 import android.os.Bundle
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.layout.*
@@ -215,37 +217,66 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
             }
             when (page) {
                 "Home" -> {
-                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Button(onClick = { run(if (running || desired) Action.STOP else Action.START) },
-                            enabled = installed && !busy, shape = CircleShape, modifier = Modifier.size(120.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = if (running) androidx.compose.ui.graphics.Color(0xFF237D59) else MaterialTheme.colorScheme.primary)) {
-                            Text("⏻", style = MaterialTheme.typography.displayMedium)
-                        }
-                        Text(state, style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
-                        if (installed) Text(if (running || desired) "Tap to stop gateway" else "Tap to start gateway")
-                    }
-                    if (status != null) {
-                        Card(Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(if (activeChain.isBlank()) "Selected VPN profile" else "Selected VPN chain",
-                                    style = MaterialTheme.typography.labelLarge)
-                                Text(activeChain.ifBlank { active }.ifBlank { "None" }, style = MaterialTheme.typography.titleLarge)
-                                if (activeChain.isNotBlank() || runningChain.isNotBlank() || selectionPending) {
-                                    Text("Profile for new connections: ${actual.takeIf { running && it.isNotBlank() } ?: "None"}")
-                                    if (runningChain.isNotBlank() && runningChain != activeChain) {
-                                        Text("Applied chain: $runningChain")
-                                    }
+                    val green = androidx.compose.ui.graphics.Color(0xFF48B981)
+                    val powerColor by animateColorAsState(
+                        targetValue = if (running) green else MaterialTheme.colorScheme.onSurfaceVariant,
+                        label = "Power state")
+                    val powerSize by animateDpAsState(
+                        targetValue = if (busy) 166.dp else 184.dp, label = "Power press")
+                    Column(Modifier.fillMaxWidth().padding(vertical = 24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Box(Modifier.size(192.dp), contentAlignment = Alignment.Center) {
+                            OutlinedButton(onClick = { run(if (running || desired) Action.STOP else Action.START) },
+                                enabled = installed && !busy, shape = CircleShape, modifier = Modifier.size(powerSize),
+                                border = androidx.compose.foundation.BorderStroke(3.dp, powerColor),
+                                colors = ButtonDefaults.outlinedButtonColors(containerColor = powerColor.copy(alpha = 0.09f))) {
+                                androidx.compose.foundation.Canvas(Modifier.size(82.dp).semantics {
+                                    contentDescription = if (running || desired) "Stop gateway" else "Start gateway"
+                                }) {
+                                    val stroke = androidx.compose.ui.graphics.drawscope.Stroke(width = 7.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                                    val inset = 8.dp.toPx()
+                                    drawArc(powerColor, startAngle = -48f, sweepAngle = 276f, useCenter = false,
+                                        topLeft = androidx.compose.ui.geometry.Offset(inset, inset),
+                                        size = androidx.compose.ui.geometry.Size(size.width - 2 * inset, size.height - 2 * inset), style = stroke)
+                                    drawLine(powerColor, androidx.compose.ui.geometry.Offset(size.width / 2, 2.dp.toPx()),
+                                        androidx.compose.ui.geometry.Offset(size.width / 2, size.height * 0.48f),
+                                        strokeWidth = 7.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
                                 }
-                                if (selectionPending) Text("Restart Gateway to apply the saved selection.")
-                                status.optJSONObject("lan")?.let { Text("LAN: ${it.optString("address")}") }
                             }
                         }
-                        if (running || (desired && selectionPending)) {
-                            OutlinedButton(onClick = { run(Action.RESTART) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Restart Gateway") }
+                        Text(state, color = if (running) green else MaterialTheme.colorScheme.onSurface,
+                            style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+                    }
+                    if (status != null) {
+                        val shownChain = if (running && runningChain.isNotBlank()) runningChain else activeChain
+                        val shownProfile = if (running && actual.isNotBlank()) actual else active
+                        OutlinedCard(Modifier.fillMaxWidth(), border = androidx.compose.foundation.BorderStroke(1.dp,
+                            if (running) green else MaterialTheme.colorScheme.outlineVariant)) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(if (shownChain.isBlank()) "VPN profile" else "VPN chain", style = MaterialTheme.typography.labelMedium)
+                                Text(shownChain.ifBlank { shownProfile }.ifBlank { "None" }, style = MaterialTheme.typography.titleLarge,
+                                    color = if (running && shownChain.isBlank()) green else MaterialTheme.colorScheme.onSurface)
+                                if (shownChain.isNotBlank()) {
+                                    val members = status.optJSONObject("chains")?.optJSONArray(shownChain).strings()
+                                    for ((index, member) in members.withIndex()) {
+                                        val inUse = running && member == actual
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text(if (inUse) "●" else if (index == 0) "○" else "↓", color = if (inUse) green else MaterialTheme.colorScheme.onSurfaceVariant)
+                                            Text(member, color = if (inUse) green else MaterialTheme.colorScheme.onSurface)
+                                        }
+                                    }
+                                    if (running && actual.isNotBlank() && actual !in members) Text(actual, color = green)
+                                }
+                                if (running && actual.isNotBlank()) status.optJSONObject("profile_servers")?.optString(actual)?.takeIf { it.isNotBlank() }?.let {
+                                    Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                                }
+                                if (selectionPending) Text("VPN selection changed. Apply to switch.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        if (desired && selectionPending) {
+                            OutlinedButton(onClick = { run(Action.RESTART) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Apply VPN selection") }
                         }
                     }
-                    OutlinedButton(onClick = { run(Action.STATUS) }, enabled = !busy && root.hasToken(), modifier = Modifier.fillMaxWidth()) { Text("Refresh") }
                 }
                 "Profiles" -> if (status != null) Profiles(status, !busy, ::run) else Text("Connect to the local controller to continue.")
                 "Settings" -> {
