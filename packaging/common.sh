@@ -4,7 +4,8 @@ umask 077
 root=/data/adb/xray-lite
 product=$root/product
 bin=$product/bin
-lock=$root/.product-install.lock
+# Older installers can leave a regular flock file at .product-install.lock.
+lock=$root/.product-install.lock.d
 step=root
 stage=
 locked=0
