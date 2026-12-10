@@ -308,13 +308,41 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
         }
         return candidate
     }
-    fun prepare(value: String) {
+    fun save(value: String) {
         link = value.trim()
-        error = if (valid(link)) "" else "Enter a valid VLESS URL."
-        editing = true
+        if (!valid(link)) {
+            error = "Enter a valid VLESS URL."
+            editing = true
+            return
+        }
+        error = ""
+        submit(Action.IMPORT, JSONObject().put("name", profileName(link)).put("link", link)) { next ->
+            if (next.status?.optBoolean("ok") == true) {
+                editing = false; link = ""; error = ""
+            } else {
+                error = next.message.ifBlank { "Import failed." }
+                editing = true
+            }
+        }
     }
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
-        result.contents?.let { prepare(it) }
+        result.contents?.let { save(it) }
+    }
+    androidx.activity.compose.BackHandler(enabled = editing && enabled) {
+        editing = false; link = ""; error = ""
+    }
+    if (editing) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { editing = false; link = ""; error = "" }, enabled = enabled) { Text("‹ Back") }
+            Text("Add VPN profile", style = MaterialTheme.typography.headlineSmall)
+        }
+        OutlinedTextField(link, { link = it; error = "" }, label = { Text("VLESS URL") },
+            enabled = enabled, minLines = 6, maxLines = 12, modifier = Modifier.fillMaxWidth())
+        if (valid(link.trim())) Text("Name: " + profileName(link.trim()))
+        if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
+        Button(onClick = { save(link) }, enabled = enabled && valid(link.trim()),
+            modifier = Modifier.fillMaxWidth()) { Text("Save") }
+        return
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text("VPN profiles", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
@@ -334,7 +362,7 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                     addMenu = false
                     val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                     val clip = clipboard.primaryClip
-                    prepare(if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(context).toString() else "")
+                    save(if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(context).toString() else "")
                 })
                 DropdownMenuItem(text = { Text("Enter manually") }, onClick = {
                     addMenu = false; link = ""; error = ""; editing = true
@@ -373,29 +401,6 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
     }
     if (names.isEmpty()) Text("No VPN profiles. Tap + to add one.")
     if (running.isNotBlank() && running != active) Text("Restart gateway to apply the selected profile.")
-    if (editing) AlertDialog(
-        onDismissRequest = { if (enabled) { editing = false; link = ""; error = "" } },
-        title = { Text("Add VPN profile") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(link, { link = it; error = "" }, label = { Text("VLESS URL") },
-                    enabled = enabled, singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth())
-                if (valid(link.trim())) Text("Name: " + profileName(link.trim()))
-                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
-            }
-        },
-        confirmButton = {
-            TextButton(enabled = enabled && valid(link.trim()), onClick = {
-                val value = link.trim()
-                submit(Action.IMPORT, JSONObject().put("name", profileName(value)).put("link", value)) { next ->
-                    if (next.status?.optBoolean("ok") == true) { editing = false; link = ""; error = "" }
-                    else error = next.message.ifBlank { "Import failed." }
-                }
-            }) { Text("Import and select") }
-        },
-        dismissButton = { TextButton(enabled = enabled, onClick = { editing = false; link = ""; error = "" }) { Text("Cancel") } }
-    )
 }
 
 @Composable
