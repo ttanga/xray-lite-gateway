@@ -8,6 +8,8 @@ import subprocess as sp
 import sys
 import time
 
+_interrupts_deferred = False
+
 def require(ok, msg):
     if not ok:
         raise RuntimeError(msg)
@@ -33,14 +35,20 @@ def network_error(output):
 
 @contextmanager
 def defer_interrupts():
+    global _interrupts_deferred
+    if _interrupts_deferred:
+        yield
+        return
     pending = []
     signals = (signal.SIGINT, signal.SIGTERM)
     handlers = {sig: signal.signal(sig, lambda signum, _: pending.append(signum)) for sig in signals}
+    _interrupts_deferred = True
     try:
         yield
     finally:
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
+        _interrupts_deferred = False
     if pending:
         raise KeyboardInterrupt(signal.Signals(pending[0]).name)
 
@@ -55,6 +63,7 @@ class Context:
         ctx.default = None
         ctx.original_intent = None
         ctx.scenario = "environment"
+        ctx.vpn_chain = ctx.vpn_session = None
         ctx.vpn_fault = None
 
     def default_route(ctx):
@@ -83,10 +92,18 @@ class Context:
         ctx.version = s["gateway_version"]
         ctx.default = ctx.default_route()
         if chain:
-            ctx.vpn_fault = chain.preflight(ctx, s)
+            chain.preflight(ctx, s)
         require(sp.run(["sudo", "-v"]).returncode == 0, "INVALID: sudo")
+        if chain:
+            from hil.vpn_session import VPNSession
+            with defer_interrupts():
+                ctx.vpn_session = VPNSession.begin(ctx, chain, s)
+                ctx.vpn_fault = ctx.vpn_session.firewall
         ctx.original_intent = s["desired_running"], s["settings"]["autostart"]
         ctx.configure_autostart(False)
+
+    def prepare_vpn_chain(ctx):
+        ctx.vpn_session.prepare(ctx.a.vpn_chain)
 
     def prepare_test_route(ctx):
         if not ctx.hop:
@@ -102,7 +119,9 @@ class Context:
     def close(ctx):
         errors = []
         actions = [ctx.restore_intent, ctx.close_routes]
-        if ctx.vpn_fault:
+        if ctx.vpn_session:
+            actions[0] = ctx.vpn_session.close
+        elif ctx.vpn_fault:
             actions.insert(0, ctx.vpn_fault.close)
         for action in actions:
             try:
@@ -111,27 +130,38 @@ class Context:
                 errors.append(str(e))
         require(not errors, "\n".join(errors))
 
-    def restore_intent(ctx):
-        if ctx.original_intent is None:
-            return
-        desired, autostart = ctx.original_intent
+    def wait_android(ctx):
         run(*ctx.adb, "wait-for-device", timeout=60)
         require(run(*ctx.adb, "get-state").stdout.strip() == "device", "RESTORE: ADB device unavailable")
         def android_ready():
             r = run(*ctx.adb, "shell", "getprop", "sys.boot_completed", check=False)
             return r.returncode == 0 and r.stdout.strip() == "1"
         ctx.wait_for(android_ready, 90, "Android boot before restoring settings")
+
+    def restore_intent(ctx, *, wait=True, apply_selection=False):
+        if ctx.original_intent is None:
+            return
+        desired, autostart = ctx.original_intent
+        if wait:
+            ctx.wait_android()
         try:
             s = ctx.xl("status")
             if desired:
-                if not s["desired_running"] or s["state"] != "running":
+                if apply_selection and s.get("selection_pending"):
+                    ctx.xl("restart")
+                    ctx.ready()
+                elif not s["desired_running"] or s["state"] != "running":
                     ctx.xl("start")
                     ctx.ready()
             elif s["desired_running"] or any(s[k] for k in ("xray_pid", "capture", "policy_routing", "listener_guard")):
                 ctx.xl("stop")
         finally:
             ctx.configure_autostart(autostart)
-        s = ctx.xl("status")
+        ctx.verify_intent(ctx.xl("status"))
+        print(f"RESTORED desired_running={desired} autostart={autostart}", flush=True)
+
+    def verify_intent(ctx, s):
+        desired, autostart = ctx.original_intent
         require(s["desired_running"] == desired and s["settings"]["autostart"] == autostart,
                 "RESTORE: Desired/Autostart readback mismatch")
         if desired:
@@ -139,7 +169,6 @@ class Context:
         else:
             require(not any(s[k] for k in ("xray_pid", "capture", "policy_routing", "listener_guard")),
                     "RESTORE: Gateway did not stop")
-        print(f"RESTORED desired_running={desired} autostart={autostart}", flush=True)
 
     def close_routes(ctx):
         if ctx.owned:
@@ -153,7 +182,12 @@ class Context:
         return run(*ctx.adb, "shell", "-T", "su -c " + shlex.quote(cmd), data=data, isolate=isolate).stdout.strip()
 
     def xl(ctx, cmd, data=None):
-        s = json.loads(ctx.root(ctx.base + "xray-lite " + cmd + " --json", data))
+        command = ctx.base + "xray-lite " + cmd + " --json"
+        if cmd in ("status", "check", "preflight"):
+            s = json.loads(ctx.root(command, data))
+        else:
+            with defer_interrupts():
+                s = json.loads(ctx.root(command, data, isolate=True))
         require(s.get("ok"), s.get("message", cmd))
         return s
 

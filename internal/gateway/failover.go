@@ -47,8 +47,9 @@ func (p Profiles) validateChain(name string, members []string) error {
 
 func (c *controller) saveChain(data []byte) error {
 	var req struct {
-		Name     string   `json:"name"`
-		Profiles []string `json:"profiles"`
+		Name       string   `json:"name"`
+		Profiles   []string `json:"profiles"`
+		CreateOnly bool     `json:"create_only,omitempty"`
 	}
 	if err := decode(data, &req); err != nil {
 		return err
@@ -62,6 +63,9 @@ func (c *controller) saveChain(data []byte) error {
 	}
 	if p.Chains == nil {
 		p.Chains = make(map[string][]string)
+	}
+	if req.CreateOnly && p.Chains[req.Name] != nil {
+		return errors.New("VPN chain already exists")
 	}
 	if p.Chains[req.Name] == nil && len(p.Chains) >= 32 {
 		return errors.New("VPN chain store is full")

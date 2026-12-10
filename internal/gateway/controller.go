@@ -44,6 +44,7 @@ type status struct {
 	ProfileProbeKinds   map[string]string    `json:"profile_probe_kinds,omitempty"`
 	ProfilePorts        map[string]int       `json:"profile_ports,omitempty"`
 	ActiveProbeFailures int                  `json:"active_probe_failures"`
+	HILProfileOps       bool                 `json:"hil_profile_ops"`
 	Profiles            []string             `json:"profiles"`
 	ActiveChain         string               `json:"active_chain"`
 	RunningChain        string               `json:"running_chain"`
@@ -461,6 +462,7 @@ func (c *controller) stop(clean bool) error {
 
 func (c *controller) report() status {
 	s := baseStatus("stopped")
+	s.HILProfileOps = true
 	s.APIVersion, s.Controller, s.APIListening = apiVersion, "running", c.apiListening
 	s.Desired, s.WaitingNetwork = c.desired, c.waitingNetwork
 	s.Recovering, s.LastError = !c.retryAt.IsZero(), c.failure
@@ -683,10 +685,7 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 		if err != nil {
 			return err
 		}
-		if err := private(c.xray, 0700); err != nil {
-			return errors.New("missing or unsafe ARM64 Xray executable")
-		}
-		if err := testXray(c.xray, renderXray(p, defaults().LAN.Port)); err != nil {
+		if err := c.checkProfile(p); err != nil {
 			return err
 		}
 		profiles.Entries[req.Name] = p
@@ -704,6 +703,13 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 		profiles.Active, profiles.ActiveChain = req.Name, ""
 	}
 	return c.saveProfiles(profiles)
+}
+
+func (c *controller) checkProfile(profile Profile) error {
+	if err := private(c.xray, 0700); err != nil {
+		return errors.New("missing or unsafe ARM64 Xray executable")
+	}
+	return testXray(c.xray, renderXray(profile, defaults().LAN.Port))
 }
 
 func (c *controller) saveProfiles(profiles Profiles) error {

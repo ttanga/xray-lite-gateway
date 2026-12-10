@@ -24,7 +24,7 @@ type request struct {
 }
 
 var commands = []string{"version", "preflight", "start", "stop", "restart", "status", "check", "cleanup",
-	"configure", "import", "select", "chains", "delete", "shutdown", "crash-xray"}
+	"configure", "import", "clone-profile", "select", "chains", "delete", "delete-chain", "shutdown", "crash-xray"}
 
 func CLI(args []string, input io.Reader, output, stderr io.Writer) int {
 	if len(args) == 0 || (len(args) == 1 && slices.Contains([]string{"help", "--help", "-h"}, args[0])) {
@@ -109,7 +109,7 @@ func CLI(args []string, input io.Reader, output, stderr io.Writer) int {
 		req := request{Schema: schema, Action: action}
 		var err error
 		switch action {
-		case "configure", "import", "select", "chains", "delete":
+		case "configure", "import", "clone-profile", "select", "chains", "delete", "delete-chain":
 			req.Data, err = io.ReadAll(io.LimitReader(input, maxJSON+1))
 			var value any
 			if err != nil || decode(req.Data, &value) != nil || value == nil {
@@ -258,8 +258,12 @@ func (c *controller) execute(req request) (status, bool) {
 		err = c.configure(req.Data)
 	case "import", "select", "delete":
 		err = c.updateProfiles(req.Action, req.Data)
+	case "clone-profile":
+		err = c.cloneProfile(req.Data)
 	case "chains":
 		err = c.saveChain(req.Data)
+	case "delete-chain":
+		err = c.deleteChain(req.Data)
 	case "probe":
 		err = c.manualProbe(req.Data)
 	default:

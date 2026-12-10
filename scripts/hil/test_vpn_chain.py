@@ -1,5 +1,6 @@
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+from dataclasses import replace
 import importlib.util
 import io
 import json
@@ -14,13 +15,13 @@ from unittest.mock import Mock, patch
 from hil.context import Context
 from hil.tests import vpn_chain_failover, vpn_chain_restart_cleanup
 from hil.vpn_chain import CHAIN, CREATE, HOOK, VPNFirewall, VpnChain, early_standby, verify_prepared_failover
+from hil.vpn_session import VPNSession, read_rollback
 
 
 CONFIG = {
     "serial": "testPixel",
     "expected_egress": "203.0.113.1",
     "vpn_chain": {
-        "name": "hil",
         "pixel_next_hop": "192.168.1.2",
         "client_interface": "en0",
         "primary": {"profile": "primary", "ip": "192.0.2.1", "port": 443, "egress": "203.0.113.1"},
@@ -61,7 +62,7 @@ class FirewallFixture:
 
 class VPNChainTest(unittest.TestCase):
     def setUp(self):
-        self.chain = VpnChain.from_config(CONFIG, CONFIG["serial"])
+        self.chain = replace(VpnChain.from_config(CONFIG, CONFIG["serial"]), name="hil")
 
     def test_preflight_rejects_wrong_serial_endpoint_and_route(self):
         config = deepcopy(CONFIG)
@@ -74,23 +75,24 @@ class VPNChainTest(unittest.TestCase):
             "active_chain": "hil", "chains": {"hil": ["primary", "backup"]},
             "profile_ports": {"primary": 443, "backup": 443}, "active_probe_failures": 0,
             "profile_servers": {"primary": "example.org", "backup": self.chain.backup.ip},
+            "hil_profile_ops": True, "profiles": ["primary", "backup"],
+            "desired_running": True, "running_chain": "hil", "selection_pending": False,
         }
         ctx = Context(SimpleNamespace(serial=CONFIG["serial"]))
         ctx.root = Mock()
         with self.assertRaisesRegex(RuntimeError, "literal IPv4"):
-            self.chain.preflight(ctx, status)
+            self.chain.verify_selection(status)
         status["profile_servers"]["primary"] = self.chain.backup.ip
         with self.assertRaisesRegex(RuntimeError, "share one IP:port"):
-            self.chain.preflight(ctx, status)
-        status["profile_servers"]["primary"] = self.chain.primary.ip
-        status.update(desired_running=True, running_chain="hil", selection_pending=False)
+            self.chain.verify_selection(status)
+        status["profile_servers"]["primary"] = "example.org"
         ctx.route = Mock(return_value={"gateway": "192.168.1.1", "interface": "en0"})
         with self.assertRaisesRegex(RuntimeError, "test host route"):
             self.chain.preflight(ctx, status)
         ctx.root.assert_not_called()
 
     def test_prepared_failover_requires_first_failure_snapshot_and_cache_evidence(self):
-        ctx = Mock(a=SimpleNamespace(vpn_chain=self.chain))
+        ctx = Mock(vpn_chain=self.chain)
         ctx.wait_for.side_effect = lambda callback, *_: callback()
         early = "2026-12-10T10:00:01.123456789Z"
         ctx.xl.return_value = {
@@ -118,7 +120,7 @@ class VPNChainTest(unittest.TestCase):
 
     def test_restart_does_not_let_runner_remove_fault_before_readback(self):
         fixture = FirewallFixture()
-        ctx = Mock(a=SimpleNamespace(vpn_chain=self.chain), target="1.1.1.1")
+        ctx = Mock(vpn_chain=self.chain, target="1.1.1.1")
         ctx.vpn_fault = VPNFirewall(ctx)
         ctx.root.side_effect = fixture.root
         before = {"running_profile": "primary", "xray_pid": 10, "lan": {"address": self.chain.pixel_next_hop}}
@@ -205,6 +207,7 @@ class RunnerTest(unittest.TestCase):
                 ctx = Context(SimpleNamespace(serial=CONFIG["serial"]))
                 ctx.root = fixture.root
                 ctx.discover = Mock()
+                ctx.prepare_vpn_chain = Mock()
                 ctx.vpn_fault = VPNFirewall(ctx)
                 ctx.restore_intent = Mock()
                 ctx.close_routes = Mock()
@@ -233,6 +236,153 @@ class RunnerTest(unittest.TestCase):
                     self.assertIn(CREATE, self.errors.getvalue())
                 else:
                     self.assertEqual(fixture.rules, [FOREIGN])
+
+    def test_recovery_targets_recorded_serial_and_propagates_rollback_failure(self):
+        pending = self.config.with_suffix(".pending.json")
+        data = {"serial": CONFIG["serial"]}
+        with patch.object(self.runner, "read_rollback", return_value=data), \
+             patch.object(self.runner, "verify_usb") as verify, \
+             patch.object(self.runner, "Context") as context, \
+             patch.object(self.runner, "VPNSession") as session, \
+             patch.object(vpn_chain_failover, "run_test") as scenario:
+            session.return_value.close.side_effect = RuntimeError("device disconnected")
+            self.assertEqual(self.main("--recover-vpn-chain", str(pending)), 1)
+            self.assertIn(str(pending), self.errors.getvalue())
+            self.assertIn("device disconnected", self.errors.getvalue())
+            verify.assert_called_once_with(CONFIG["serial"])
+            scenario.assert_not_called()
+            context.return_value.discover.assert_not_called()
+            verify.reset_mock()
+            self.assertEqual(self.main("--recover-vpn-chain", str(pending), "--serial", "other"), 1)
+            verify.assert_not_called()
+
+
+class SessionTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.ctx = Context(SimpleNamespace(serial=CONFIG["serial"], config=Path(directory.name) / "hil.json"))
+        self.source = VpnChain.from_config(CONFIG, CONFIG["serial"])
+        self.firewall = FirewallFixture()
+        self.ctx.root = Mock(side_effect=self.firewall.root)
+        self.ctx.wait_android = Mock()
+        self.ctx.ready = Mock(side_effect=lambda **_: self.xl("status"))
+        self.ctx.validate_source = Mock()
+        self.ctx.xl = Mock(side_effect=self.xl)
+        self.ctx.route = Mock(return_value={"gateway": self.source.pixel_next_hop, "interface": "en0",
+                                            "destination": self.ctx.target, "flags": "<HOST>"})
+        self.profiles = {"primary": ("one.example.test", 443), "backup": ("two.example.test", 8443)}
+        self.chains = {"original": ["primary", "backup"]}
+        self.active_chain, self.active_profile = "original", ""
+        self.running_chain, self.running_profile = "original", "primary"
+        self.desired = self.autostart = True
+        self.pid = 10
+        self.events = []
+        self.fail_command = None
+
+    def xl(self, command, data=None):
+        req = json.loads(data) if data else {}
+        if command != "status":
+            self.events.append(command)
+        if command == "clone-profile":
+            self.profiles[req["name"]] = req["server"], req["port"]
+        if command == "chains":
+            self.assertTrue(req["create_only"])
+            self.chains[req["name"]] = req["profiles"]
+        if command == "select":
+            self.active_chain = req["name"] if req["chain"] else ""
+            self.active_profile = "" if req["chain"] else req["name"]
+            if self.active_chain == "original" or self.active_profile == "primary":
+                self.assertEqual(self.firewall.rules, [FOREIGN])
+        if command == "restart":
+            self.running_chain = self.active_chain
+            self.running_profile = self.chains[self.running_chain][0] if self.running_chain else self.active_profile
+            self.desired = True
+            self.pid += 1
+        if command == "stop":
+            self.desired = False
+            self.pid = 0
+            self.running_chain = self.running_profile = ""
+        if command == "delete-chain":
+            self.assertNotIn(req["name"], (self.active_chain, self.running_chain))
+            del self.chains[req["name"]]
+        if command == "delete":
+            self.assertNotIn(req["name"], (self.active_profile, self.running_profile))
+            del self.profiles[req["name"]]
+        if command == "configure":
+            self.autostart = req["autostart"]
+        if command == self.fail_command:
+            self.fail_command = None
+            raise subprocess.TimeoutExpired(command, 1)
+        return {
+            "active_chain": self.active_chain, "active_profile": self.active_profile,
+            "running_chain": self.running_chain, "running_profile": self.running_profile,
+            "profiles": list(self.profiles), "chains": self.chains.copy(), "desired_running": self.desired,
+            "profile_servers": {name: endpoint[0] for name, endpoint in self.profiles.items()},
+            "profile_ports": {name: endpoint[1] for name, endpoint in self.profiles.items()},
+            "settings": {"autostart": self.autostart}, "state": "running" if self.desired else "stopped",
+            "selection_pending": self.desired and (self.running_chain != self.active_chain or
+                                                   not self.running_chain and self.running_profile != self.active_profile),
+            "lan": {"address": self.source.pixel_next_hop}, "xray_pid": self.pid,
+            "hil_profile_ops": True, "active_probe_failures": 0,
+            **dict.fromkeys(("capture", "policy_routing", "listener_guard"), self.desired),
+        }
+
+    def begin(self):
+        status = self.xl("status")
+        self.source.preflight(self.ctx, status)
+        session = VPNSession.begin(self.ctx, self.source, status)
+        self.ctx.configure_autostart(False)
+        return session
+
+    def test_rolls_back_after_partial_creation_with_lost_reply(self):
+        for failed in ("clone-profile", "chains"):
+            with self.subTest(failed=failed), redirect_stdout(io.StringIO()):
+                session = self.begin()
+                self.fail_command = failed
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    session.prepare(self.source)
+                self.assertTrue(read_rollback(session.path)["created"])
+                self.assertEqual(session.path.stat().st_mode & 0o777, 0o600)
+                session.close()
+                self.assertEqual(self.active_chain, "original")
+                self.assertEqual((self.pid, self.desired, self.autostart), (10, True, True))
+                self.assertEqual(set(self.profiles), {"primary", "backup"})
+                self.assertEqual(set(self.chains), {"original"})
+                self.assertFalse(session.path.exists())
+
+    def test_lost_device_leaves_replayable_journal_and_cleans_firewall_first(self):
+        session = self.begin()
+        session.prepare(self.source)
+        self.assertEqual(self.active_chain, self.ctx.vpn_chain.name)
+        session.firewall.block(self.ctx.vpn_chain.primary)
+        self.ctx.root.side_effect = RuntimeError("device disconnected")
+        events = list(self.events)
+        with self.assertRaisesRegex(RuntimeError, "rollback pending"):
+            session.close()
+        self.assertEqual(self.events, events)
+        saved = read_rollback(session.path)
+        self.assertEqual(saved["firewall"], [self.ctx.vpn_chain.primary.profile])
+        self.assertNotIn("example.test", session.path.read_text())
+        self.ctx.root.side_effect = self.firewall.root
+        with redirect_stdout(io.StringIO()):
+            VPNSession(self.ctx, session.path, saved).close()
+        self.assertEqual(self.firewall.rules, [FOREIGN])
+        self.assertEqual(self.running_chain, "original")
+        self.assertEqual(self.events[len(events):], ["select", "restart", "configure", "delete-chain", "delete", "delete"])
+        self.assertFalse(session.path.exists())
+
+    def test_restores_original_single_profile_and_stopped_gateway(self):
+        self.active_chain, self.active_profile = "", "primary"
+        self.xl("stop")
+        session = self.begin()
+        session.prepare(self.source)
+        with redirect_stdout(io.StringIO()):
+            session.close()
+        self.assertEqual((self.active_chain, self.active_profile), ("", "primary"))
+        self.assertEqual((self.pid, self.desired, self.autostart), (0, False, True))
+        self.assertEqual(set(self.profiles), {"primary", "backup"})
+        self.assertFalse(session.path.exists())
 
 
 if __name__ == "__main__":

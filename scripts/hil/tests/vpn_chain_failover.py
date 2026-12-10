@@ -11,7 +11,7 @@ NEEDS_VPN_CHAIN = True
 
 
 def run_test(ctx):
-    chain, firewall = ctx.a.vpn_chain, ctx.vpn_fault
+    chain, firewall = ctx.vpn_chain, ctx.vpn_fault
     primary, backup = chain.primary, chain.backup
     start = baseline(ctx)
     pid = start["xray_pid"]

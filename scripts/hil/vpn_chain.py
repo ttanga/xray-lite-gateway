@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import ipaddress
 import re
@@ -39,11 +39,11 @@ class Endpoint:
 
 @dataclass(frozen=True)
 class VpnChain:
-    name: str
     pixel_next_hop: str
     client_interface: str
     primary: Endpoint
     backup: Endpoint
+    name: str = ""
 
     @classmethod
     def from_config(cls, config, serial):
@@ -55,18 +55,15 @@ class VpnChain:
         require(primary.profile != backup.profile, "primary and backup profiles must differ")
         require((primary.ip, primary.port) != (backup.ip, backup.port), "VPN profiles share one IP:port")
         require(primary.egress != backup.egress, "primary and backup egress IPs must differ")
-        name, iface = data["name"], data["client_interface"]
-        require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name), "invalid VPN chain name")
+        iface = data["client_interface"]
         require(isinstance(iface, str) and re.fullmatch(r"[A-Za-z0-9]+", iface), "invalid macOS interface")
-        return cls(name, str(ipaddress.IPv4Address(data["pixel_next_hop"])), iface, primary, backup)
+        return cls(str(ipaddress.IPv4Address(data["pixel_next_hop"])), iface, primary, backup)
 
     def verify_device(self, ctx):
-        usb = run("adb", "-d", "get-serialno", check=False)
-        require(usb.returncode == 0 and usb.stdout.strip() == ctx.a.serial,
-                "INVALID: expected the configured Pixel as the only USB ADB device")
+        verify_usb(ctx.a.serial)
         require(ctx.pid("xray-lite"), "INVALID: start Controller before VPN chain HIL")
 
-    def verify_selection(self, status):
+    def verify_selection(self, status, *, running=True):
         members = [self.primary.profile, self.backup.profile]
         require(status.get("active_chain") == self.name and status.get("chains", {}).get(self.name) == members,
                 "INVALID: selected VPN chain must contain the configured primary and backup in order")
@@ -84,7 +81,7 @@ class VpnChain:
         for endpoint, address in zip((self.primary, self.backup), actual):
             require(address == (endpoint.ip, endpoint.port),
                     f"INVALID: {endpoint.profile} endpoint differs from the configured test IP:port")
-        if status["desired_running"]:
+        if running and status["desired_running"]:
             require(status.get("running_chain") == self.name and not status.get("selection_pending"),
                     "INVALID: running VPN chain differs from selection")
 
@@ -102,23 +99,36 @@ class VpnChain:
                     "INVALID: configured next hop is missing from Pixel")
 
     def preflight(self, ctx, status):
-        self.verify_selection(status)
+        require(status.get("hil_profile_ops") and "profile_ports" in status and "active_probe_failures" in status,
+                "INVALID: Controller lacks VPN chain HIL profile operations or diagnostics")
+        require(all(endpoint.profile in status["profiles"] for endpoint in (self.primary, self.backup)),
+                "INVALID: both source profiles must exist on Pixel")
+        require(len(status["profiles"]) <= 30 and len(status["chains"]) < 32,
+                "INVALID: Controller needs space for two test profiles and one test chain")
+        require(not status["desired_running"] or not status["selection_pending"],
+                "INVALID: apply the saved Gateway selection before HIL")
         self.verify_route(ctx, status)
         ctx.validate_source(self.client_interface)
-        if status["desired_running"]:
-            require(status["running_profile"] == self.primary.profile and status["active_probe_failures"] == 0,
-                    "INVALID: VPN chain must be healthy on the primary before testing")
-        firewall = VPNFirewall(ctx)
-        firewall.verify_absent()
-        return firewall
+        VPNFirewall(ctx).verify_absent()
+
+    def temporary(self, name):
+        return replace(self, name=name, primary=replace(self.primary, profile=name + "-primary"),
+                       backup=replace(self.backup, profile=name + "-backup"))
+
+
+def verify_usb(serial):
+    usb = run("adb", "-d", "get-serialno", check=False)
+    require(usb.returncode == 0 and usb.stdout.strip() == serial,
+            "INVALID: expected the configured Pixel as the only USB ADB device")
 
 
 class VPNFirewall:
-    def __init__(self, ctx):
+    def __init__(self, ctx, record_attempt=None):
         self.ctx = ctx
         self.owned = False
         self.attempted = set()
         self.blocked = set()
+        self.record_attempt = record_attempt
 
     def read(self):
         # Read the full table to see OUTPUT, the chain body and any other references.
@@ -158,10 +168,12 @@ class VPNFirewall:
             edits = [endpoint.rule]
             if not self.owned:
                 self.verify_absent()
-                self.owned = True
                 edits = [CREATE, endpoint.rule, f"-I OUTPUT 1 -j {CHAIN}"]
             else:
                 self.verify_blocked()
+            if self.record_attempt:
+                self.record_attempt(endpoint.profile)
+            self.owned = True
             self.attempted.add(endpoint.rule)
             self.apply(edits)
             self.blocked.add(endpoint.rule)
@@ -188,6 +200,8 @@ class VPNFirewall:
                     self.apply(edits)
             finally:
                 self.verify_absent()
+            if self.record_attempt:
+                self.record_attempt(None)
             self.owned = False
             self.attempted.clear()
             self.blocked.clear()
@@ -199,16 +213,11 @@ def check_guards(ctx, status):
 
 
 def baseline(ctx):
-    chain = ctx.a.vpn_chain
+    chain = ctx.vpn_chain
     s = ctx.xl("status")
     chain.verify_selection(s)
     chain.verify_route(ctx, s)
     ctx.vpn_fault.verify_absent()
-    if not s["desired_running"]:
-        ctx.xl("start")
-        s = ctx.ready()
-        chain.verify_selection(s)
-        chain.verify_route(ctx, s)
     ctx.hop, ctx.iface = chain.pixel_next_hop, chain.client_interface
     ctx.validate_source()
     require(s["state"] == "running" and s["running_profile"] == chain.primary.profile and s["capture"]
@@ -242,7 +251,7 @@ def wait_transition(ctx, before, reason, profile, pid):
         s = ctx.xl("status")
         require_pid(s, pid)
         event = next((e for e in reversed(s["failover_events"]) if event_key(e) not in previous
-                      and e["chain"] == ctx.a.vpn_chain.name and e["reason"] == reason
+                      and e["chain"] == ctx.vpn_chain.name and e["reason"] == reason
                       and e.get("profile", "") == profile), None)
         if event and s["state"] == state and s["running_profile"] == profile and s["capture"] == bool(profile):
             return s, event
@@ -258,7 +267,7 @@ def moment(value):
 
 
 def early_standby(ctx, before, pid):
-    chain = ctx.a.vpn_chain
+    chain = ctx.vpn_chain
     primary, backup = chain.primary.profile, chain.backup.profile
     old_times = before.get("profile_checked") or {}
 

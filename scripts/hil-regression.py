@@ -8,10 +8,27 @@ import signal
 import sys
 import time
 from hil.context import Context, defer_interrupts
-from hil.vpn_chain import VpnChain
+from hil.vpn_chain import VpnChain, verify_usb
+from hil.vpn_session import VPNSession, read_rollback, rollback_path
 
 def interrupt(signum, _frame):
     raise KeyboardInterrupt(signal.Signals(signum).name)
+
+def recover(args):
+    path = args.recover_vpn_chain
+    try:
+        with defer_interrupts():
+            data = read_rollback(path)
+            if args.serial and args.serial != data["serial"]:
+                raise RuntimeError("--serial differs from rollback record")
+            args.serial = data["serial"]
+            verify_usb(args.serial)
+            VPNSession(Context(args), path, data).close()
+    except (Exception, KeyboardInterrupt) as e:
+        print(f"VPN chain recovery failed for {path}: {e}", file=sys.stderr)
+        return 1
+    print(f"VPN chain rollback completed: {path}", flush=True)
+    return 0
 
 def main():
     tests = {}
@@ -34,7 +51,13 @@ def main():
     p.add_argument("--egress")
     p.add_argument("--dns")
     p.add_argument("--disruptive", action="store_true")
+    p.add_argument("--recover-vpn-chain", type=Path, metavar="JOURNAL",
+                   help="finish a recorded VPN chain rollback without running scenarios")
     a = p.parse_args()
+    if a.recover_vpn_chain:
+        if a.list or a.only or a.group or a.all or a.exclude or a.mode != "full":
+            p.error("--recover-vpn-chain must be used without scenario selection")
+        return recover(a)
     ordered = sorted(tests.values(), key=lambda t: (t.ORDER, t.NAME))
     only = a.only.split(",") if a.only else []
     exclude = a.exclude.split(",") if a.exclude else []
@@ -54,6 +77,9 @@ def main():
         p.error("--disruptive required")
     config = json.loads(a.config.read_text()) if a.config.exists() else {}
     a.serial = a.serial or config.get("serial", "27081JEGR16707")
+    pending = rollback_path(a.config)
+    if pending.exists() or pending.is_symlink():
+        p.error(f"VPN chain rollback pending; use --recover-vpn-chain '{pending}'")
     chain_selected = any(getattr(t, "NEEDS_VPN_CHAIN", False) for t in selected)
     a.vpn_chain = None
     if chain_selected and a.disruptive:
@@ -88,6 +114,8 @@ def main():
             start = time.monotonic()
             ctx.scenario = stage
             print("START", stage, flush=True)
+            if getattr(t, "NEEDS_VPN_CHAIN", False):
+                ctx.prepare_vpn_chain()
             if t.NEEDS_ROUTE:
                 ctx.prepare_test_route()
                 if t.NAME != "baseline":
