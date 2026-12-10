@@ -132,7 +132,17 @@ class Context:
             require(r.returncode == 0 and set(r.stdout.split()) == set(ctx.a.dns.split(",")), "FAIL: UDP answer")
 
     def pid(ctx, name):
-        return ctx.root("pidof " + name + " || true")
+        if name != "xray-lite":
+            return ctx.root("pidof " + name + " || true")
+        matches = []
+        for pid in ctx.root("pidof xray-lite || true").split():
+            require(pid.isdigit(), "INVALID: malformed PID")
+            exe = ctx.root("readlink /proc/" + pid + "/exe || true")
+            args = ctx.root("cat /proc/" + pid + "/cmdline 2>/dev/null || true").split("\x00")
+            if exe == ctx.base + "xray-lite" and len(args) > 1 and args[1] == "_serve":
+                matches.append(pid)
+        require(len(matches) <= 1, "INVALID: multiple Controller processes")
+        return matches[0] if matches else ""
 
     def guards(ctx):
         for tool in ("iptables", "ip6tables"):
