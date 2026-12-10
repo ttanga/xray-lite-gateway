@@ -1,6 +1,14 @@
 package org.xraylite.gateway
 
 import android.os.Bundle
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.VpnKey
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.foundation.clickable
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
@@ -192,7 +200,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
             NavigationBar {
                 for (item in listOf("Home", "Profiles", "Settings")) {
                     NavigationBarItem(selected = page == item, onClick = { page = item },
-                        icon = { Icon(androidx.compose.ui.res.painterResource(when(item) { "Home" -> android.R.drawable.ic_menu_view; "Profiles" -> android.R.drawable.ic_menu_agenda; else -> android.R.drawable.ic_menu_preferences }), contentDescription = null, modifier = Modifier.size(30.dp)) }, label = { Text(item) })
+                        icon = { Icon(when(item) { "Home" -> Icons.Filled.Home; "Profiles" -> Icons.Filled.VpnKey; else -> Icons.Filled.Settings }, contentDescription = null, modifier = Modifier.size(28.dp)) }, label = { Text(item) })
                 }
             }
         }
@@ -392,7 +400,6 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
     var addMenu by remember { mutableStateOf(false) }
     var expandedProfiles by remember { mutableStateOf(setOf<String>()) }
     var profileMenu by remember { mutableStateOf<String?>(null) }
-    var chainMenu by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf(false) }
     var link by remember { mutableStateOf("") }
@@ -496,15 +503,6 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
             dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } })
     }
     val green = androidx.compose.ui.graphics.Color(0xFF48B981)
-    pending?.let { choice ->
-        Button(onClick = {
-            submit(Action.SELECT, JSONObject().put("name", choice.first).put("chain", choice.second)) { next ->
-                if (next.status?.optBoolean("ok") == true) {
-                    pending = null
-                }
-            }
-        }, enabled = enabled, modifier = Modifier.fillMaxWidth()) { Text("Apply selection: " + choice.first) }
-    }
     for (profile in names) {
         val selected = pending?.let { !it.second && it.first == profile } ?: (savedChain.isBlank() && profile == active)
         val isRunning = profile == running && status.optString("state") == "running"
@@ -523,16 +521,16 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                     Text(profile, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     status.optJSONObject("profile_servers")?.optString(profile)?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
-                ProfileLatency(status, profile)
-                IconButton(onClick = { expandedProfiles = if (profile in expandedProfiles) expandedProfiles - profile else expandedProfiles + profile }, modifier = Modifier.size(40.dp)) { Text(if (profile in expandedProfiles) "⌃" else "⌄", style = MaterialTheme.typography.titleLarge) }
-                IconButton(onClick = { submit(Action.PROBE, JSONObject().put("name", profile)) {} }, enabled = enabled, modifier = Modifier.size(40.dp).semantics { contentDescription = "Check $profile" }) { Text("↻") }
-                IconButton(onClick = { profileMenu = profile }, enabled = enabled, modifier = Modifier.size(48.dp)) { Text("⋮", style = MaterialTheme.typography.headlineSmall) }
+                Box(Modifier.width(64.dp), contentAlignment = Alignment.Center) { ProfileLatency(status, profile) }
+                IconButton(onClick = { expandedProfiles = if (profile in expandedProfiles) expandedProfiles - profile else expandedProfiles + profile }, modifier = Modifier.size(48.dp)) { Icon(if (profile in expandedProfiles) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, if (profile in expandedProfiles) "Collapse statistics" else "Expand statistics") }
+                IconButton(onClick = { submit(Action.PROBE, JSONObject().put("name", profile)) {} }, enabled = enabled, modifier = Modifier.size(40.dp).semantics { contentDescription = "Check $profile" }) { Icon(Icons.Filled.Refresh, "Check profile") }
+                IconButton(onClick = { profileMenu = profile }, enabled = enabled, modifier = Modifier.size(48.dp)) { Icon(Icons.Filled.MoreVert, "Profile options") }
             }
             if (profile in expandedProfiles) Column(Modifier.padding(12.dp)) { TrafficPanel(status, profile) }
         }
     }
     profileMenu?.let { profile ->
-        AlertDialog(onDismissRequest = { profileMenu = null }, title = { Text(profile) }, text = { Column { TextButton(onClick = { profileMenu = null; pending = if (savedChain.isBlank() && profile == active) null else profile to false }) { Text("Select") }; TextButton(onClick = { profileMenu = null; deleting = profile }) { Text("Delete") } } }, confirmButton = { TextButton(onClick = { profileMenu = null }) { Text("Close") } })
+        AlertDialog(onDismissRequest = { profileMenu = null }, title = { Text(profile) }, text = { Column { TextButton(onClick = { profileMenu = null; deleting = profile }) { Text("Delete") } } }, confirmButton = { TextButton(onClick = { profileMenu = null }) { Text("Close") } })
     }
     if (names.isEmpty()) Text("No VPN profiles. Tap + to add one.")
     if (chains != null) {
@@ -550,7 +548,7 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
             OutlinedCard(Modifier.fillMaxWidth().clickable(enabled = enabled) { pending = if (chain == activeChain) null else chain to true }, border = androidx.compose.foundation.BorderStroke(if (selected) 2.dp else 1.dp,
                 if (selected) green else MaterialTheme.colorScheme.outlineVariant)) {
                 Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) { Text(chain, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f)); IconButton(onClick = { chainMenu = chain }, enabled = enabled, modifier = Modifier.size(48.dp)) { Text("⋮", style = MaterialTheme.typography.headlineSmall) } }
+                    Row(verticalAlignment = Alignment.CenterVertically) { Text(chain, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f)); Box(Modifier.width(80.dp), contentAlignment = Alignment.Center) { if (chain == status.optString("running_chain")) ProfileLatency(status, running) }; IconButton(onClick = { editingChain = chain }, enabled = enabled, modifier = Modifier.size(48.dp)) { Icon(Icons.Filled.MoreVert, "Edit chain") } }
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -560,7 +558,6 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                             Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 if (index > 0) Text("→")
                                 Text(member, color = if (chain == status.optString("running_chain") && member == running && status.optString("state") == "running") green else MaterialTheme.colorScheme.onSurface)
-                                if (chain == status.optString("running_chain") && member == running) ProfileLatency(status, member)
                             }
                         }
                     }
@@ -569,8 +566,16 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
             }
         }
     }
-    chainMenu?.let { chain ->
-        AlertDialog(onDismissRequest = { chainMenu = null }, title = { Text(chain) }, text = { Column { TextButton(onClick = { chainMenu = null; pending = if (chain == status.optString("active_chain")) null else chain to true }) { Text("Select") }; TextButton(onClick = { chainMenu = null; editingChain = chain }) { Text("Edit") } } }, confirmButton = { TextButton(onClick = { chainMenu = null }) { Text("Close") } })
+    pending?.let { choice ->
+        HorizontalDivider()
+        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedButton(onClick = { pending = null }, enabled = enabled, modifier = Modifier.weight(1f)) { Text("Cancel") }
+            Button(onClick = {
+                submit(Action.SELECT, JSONObject().put("name", choice.first).put("chain", choice.second)) { next ->
+                    if (next.status?.optBoolean("ok") == true) pending = null
+                }
+            }, enabled = enabled, modifier = Modifier.weight(1f)) { Text("Apply") }
+        }
     }
     if (status.optBoolean("selection_pending", running.isNotBlank() && running != active)) {
         Text("Restart Gateway on Home to apply the saved selection.")
