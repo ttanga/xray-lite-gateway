@@ -3,6 +3,8 @@ package org.xraylite.gateway
 import android.os.Bundle
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ExpandMore
@@ -267,7 +269,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { picker = true }, verticalAlignment = Alignment.CenterVertically) {
                                     Text(choice?.first ?: shownChain.ifBlank { shownProfile }.ifBlank { "None" }, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                                    Text(if (choice?.second ?: shownChain.isNotBlank()) "VPN chain" else "VPN profile", style = MaterialTheme.typography.labelMedium)
+                                    Text(if (choice?.second ?: shownChain.isNotBlank()) "VPN chain" else "VPN profile", style = MaterialTheme.typography.bodyMedium)
                                     Icon(Icons.Filled.ExpandMore, "Choose VPN")
                                     DropdownMenu(expanded = picker, onDismissRequest = { picker = false }) {
                                         for (name in status.optJSONArray("profiles").strings()) DropdownMenuItem(text = { Text(name) }, onClick = { choice = if (activeChain.isBlank() && name == active) null else name to false; picker = false })
@@ -280,10 +282,12 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                                 for ((index, member) in members.withIndex()) {
                                     val inUse = running && member == actual && choice == null
                                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text(if (inUse) "●" else if (index == 0) "○" else "→", color = if (inUse) green else MaterialTheme.colorScheme.onSurfaceVariant)
-                                        Text(member, color = if (inUse) green else MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
-                                        Text(status.optJSONObject("profile_servers")?.optString(member).orEmpty(), modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        if (inUse) ProfileLatency(status, member)
+                                        Box(Modifier.width(20.dp), contentAlignment = Alignment.CenterStart) {
+                                            Text(if (inUse) "●" else if (index == 0) "○" else "→", color = if (inUse) green else MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.titleMedium)
+                                        }
+                                        Text(member, color = if (inUse) green else MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Start)
+                                        Text(status.optJSONObject("profile_servers")?.optString(member).orEmpty(), modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Start)
+                                        Box(Modifier.width(58.dp), contentAlignment = Alignment.CenterEnd) { if (inUse) ProfileLatency(status, member) }
                                     }
                                 }
                                 choice?.let { selected ->
@@ -714,16 +718,22 @@ private fun TrafficPanel(status: JSONObject, profile: String?) {
     HorizontalDivider()
     if (traffic == null || (profile != null && !traffic.has(profile))) {
         Text("Traffic statistics unavailable", style = MaterialTheme.typography.bodySmall)
-    } else Row(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-        Column(Modifier.weight(1f)) {
-            Text("↓ Download", style = MaterialTheme.typography.labelMedium)
-            Text(bytes(total("down")), style = MaterialTheme.typography.titleLarge)
-            Text(speed(total("down_rate")))
+     } else Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        Column(Modifier.weight(1f).fillMaxWidth(), horizontalAlignment = Alignment.Start) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Filled.ArrowDownward, null, modifier = Modifier.size(26.dp))
+                Text("Download", style = MaterialTheme.typography.titleMedium)
+            }
+            Text(bytes(total("down")), style = MaterialTheme.typography.headlineSmall)
+            Text(speed(total("down_rate")), style = MaterialTheme.typography.bodyLarge)
         }
-        Column(Modifier.weight(1f)) {
-            Text("↑ Upload", style = MaterialTheme.typography.labelMedium)
-            Text(bytes(total("up")), style = MaterialTheme.typography.titleLarge)
-            Text(speed(total("up_rate")))
+        Column(Modifier.weight(1f).fillMaxWidth(), horizontalAlignment = Alignment.Start) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Filled.ArrowUpward, null, modifier = Modifier.size(26.dp))
+                Text("Upload", style = MaterialTheme.typography.titleMedium)
+            }
+            Text(bytes(total("up")), style = MaterialTheme.typography.headlineSmall)
+            Text(speed(total("up_rate")), style = MaterialTheme.typography.bodyLarge)
         }
     }
     if (profile == null) {
