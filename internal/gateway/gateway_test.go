@@ -87,6 +87,26 @@ func TestSettingsAndPrivateStorage(t *testing.T) {
 	}
 }
 
+func TestLowLatencyDefaultAndSavedChoice(t *testing.T) {
+	c := controller{home: t.TempDir(), run: t.TempDir()}
+	if settings, err := c.settings(); err != nil || !settings.LowLatency {
+		t.Fatalf("new installation did not default to Low Latency: %+v, %v", settings, err)
+	}
+	if err := c.configure([]byte(`{"schema":1,"lan":{"port":15080},"low_latency":false}`)); err != nil {
+		t.Fatal(err)
+	}
+	reopened := controller{home: c.home, run: c.run}
+	if settings, err := reopened.settings(); err != nil || settings.LowLatency {
+		t.Fatalf("reopened installation lost the explicit disabled setting: %+v, %v", settings, err)
+	}
+	if err := reopened.configure([]byte(`{"schema":1,"lan":{"port":15081}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if settings, err := reopened.settings(); err != nil || settings.LowLatency || settings.LAN.Port != 15081 {
+		t.Fatalf("unrelated update did not keep Low Latency disabled: %+v, %v", settings, err)
+	}
+}
+
 func samplePlan() plan {
 	return plan{LAN: LAN{Interface: "wlan0", Source: "192.0.2.25/32", Destination: "198.51.100.20/32", Port: 15080},
 		Address: netip.MustParseAddr("192.0.2.3"), Subnet: netip.MustParsePrefix("192.0.2.0/24"),

@@ -35,16 +35,6 @@ def main():
     p.add_argument("--disruptive", action="store_true")
     a = p.parse_args()
     ordered = sorted(tests.values(), key=lambda t: (t.ORDER, t.NAME))
-    if a.list:
-        for t in ordered:
-            print(t.NAME, ",".join(t.GROUPS), "disruptive" if t.DISRUPTIVE else "")
-        return 0
-    config = json.loads(a.config.read_text()) if a.config.exists() else {}
-    a.serial = a.serial or config.get("serial", "27081JEGR16707")
-    a.egress = a.egress or config.get("expected_egress")
-    a.dns = a.dns or config.get("dns", "104.20.23.154,172.66.147.243")
-    if not a.egress:
-        p.error("--egress or expected_egress in config required")
     only = a.only.split(",") if a.only else []
     exclude = a.exclude.split(",") if a.exclude else []
     unknown = set(only + exclude) - tests.keys()
@@ -55,8 +45,18 @@ def main():
                 (t.NAME in only if only else not group or group in t.GROUPS)]
     if not selected:
         p.error("no tests selected")
+    if a.list:
+        for t in selected:
+            print(t.NAME, ",".join(t.GROUPS), "disruptive" if t.DISRUPTIVE else "")
+        return 0
     if only and any(t.DISRUPTIVE for t in selected) and not a.disruptive:
         p.error("--disruptive required")
+    config = json.loads(a.config.read_text()) if a.config.exists() else {}
+    a.serial = a.serial or config.get("serial", "27081JEGR16707")
+    a.egress = a.egress or config.get("expected_egress")
+    a.dns = a.dns or config.get("dns", "104.20.23.154,172.66.147.243")
+    if not a.egress:
+        p.error("--egress or expected_egress in config required")
     ctx = Context(a)
     signal.signal(signal.SIGTERM, interrupt)
     stage = "environment"
@@ -71,11 +71,12 @@ def main():
                 skipped += 1
                 continue
             start = time.monotonic()
+            ctx.scenario = stage
             print("START", stage, flush=True)
             if t.NEEDS_ROUTE:
                 ctx.prepare_test_route()
                 if t.NAME != "baseline":
-                    ctx.traffic()
+                    ctx.traffic(phase="baseline")
             t.run_test(ctx)
             print("PASS", stage, f"{time.monotonic()-start:.1f}s", flush=True)
             passed += 1

@@ -17,5 +17,5 @@ def run_test(ctx):
     ctx.guards()
     ctx.traffic(True)
     ctx.xl("start")
-    ctx.ready()
+    ctx.ready(verify_low_latency=True)
     ctx.traffic()

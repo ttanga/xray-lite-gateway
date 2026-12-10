@@ -12,7 +12,7 @@ def run_test(ctx):
     ctx.configure_autostart(True)
     ctx.boot()
     ctx.wait_for(lambda: bool(ctx.pid("xray-lite")) and bool(ctx.pid("xray")), 90, "boot running processes")
-    s = ctx.ready()
+    s = ctx.ready(verify_low_latency=True)
     require(s["desired_running"] and s["settings"]["autostart"], "FAIL: running boot settings lost")
     ctx.refresh_route(s)
     ctx.traffic()

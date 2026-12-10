@@ -469,6 +469,7 @@ func (c *controller) configure(data []byte) error {
 	old, oldErr := c.settings()
 	s := defaults()
 	s.Schema, s.Autostart = 0, old.Autostart
+	s.LowLatency = old.LowLatency
 	if err := decode(data, &s); err != nil {
 		return err
 	}

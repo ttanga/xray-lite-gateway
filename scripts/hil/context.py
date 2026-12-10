@@ -16,6 +16,19 @@ def run(*cmd, check=True, timeout=20, data=None):
         raise RuntimeError(f"{cmd[0]} exit {r.returncode}: {r.stderr.strip()}")
     return r
 
+def ipv4_or_none(value):
+    try:
+        return str(ipaddress.IPv4Address(value))
+    except ipaddress.AddressValueError:
+        return None
+
+def network_error(output):
+    # Report tool errors, never the raw HTTP body, DNS output or Controller data.
+    lines = [line for line in output.splitlines() if line.strip() and not re.search(
+        r"(?i)vless://|authorization|bearer\s|token\s*[:=]|password\s*[:=]|://\S+@", line
+    )]
+    return " / ".join(lines)[:500] or None
+
 class Context:
     def __init__(ctx, args):
         ctx.a = args
@@ -26,6 +39,7 @@ class Context:
         ctx.hop = ctx.iface = ""
         ctx.default = None
         ctx.original_intent = None
+        ctx.scenario = "environment"
 
     def default_route(ctx):
         out = run("route", "-n", "get", "-inet", "default").stdout
@@ -41,6 +55,8 @@ class Context:
     def discover(ctx):
         require(sys.platform == "darwin", "INVALID: host adapter not implemented for " + sys.platform)
         ipaddress.IPv4Address(ctx.a.egress)
+        for answer in ctx.a.dns.split(","):
+            ipaddress.IPv4Address(answer)
         require(sp.run(["sudo", "-v"]).returncode == 0, "INVALID: sudo")
         require(run(*ctx.adb, "get-state").stdout.strip() == "device", "INVALID: ADB")
         s = ctx.xl("status")
@@ -57,7 +73,7 @@ class Context:
             if not s["desired_running"]:
                 ctx.xl("start")
                 s = ctx.ready()
-            ctx.refresh_route(s)
+            ctx.refresh_route(s, phase="baseline")
             print("Controller", ctx.version, "Pixel", ctx.hop, "Host", ctx.local, "Default", ctx.default, flush=True)
         else:
             ctx.prepare()
@@ -123,44 +139,150 @@ class Context:
         require(r.get("gateway") == ctx.hop and r.get("interface") == ctx.iface,
                 "INVALID: wrong next hop: " + str(r))
 
-    def prepare(ctx):
-        r = ctx.route()
+    def probe_route(ctx):
+        try:
+            return ctx.route(), None
+        except (RuntimeError, OSError, sp.TimeoutExpired) as e:
+            return {}, str(e)
+
+    def prepare(ctx, phase="baseline"):
+        r, error = ctx.probe_route()
+        if error:
+            ctx.traffic_failure(phase, "route", "wrong test route", r, error=error)
         if r.get("gateway") != ctx.hop:
             flags = r.get("flags", "")
             if "HOST" in flags and not ("WASCLONED" in flags and "IFSCOPE" in flags):
-                raise RuntimeError("INVALID: foreign host route")
+                ctx.traffic_failure(phase, "route", "wrong test route", r, error="foreign host route")
             result = run("sudo", "-n", "route", "-n", "add", "-inet", "-host", ctx.target, ctx.hop, check=False)
             ctx.owned = ctx.owned or result.returncode == 0
-            r = ctx.route()
+            r, error = ctx.probe_route()
+            if error:
+                ctx.traffic_failure(phase, "route", "wrong test route", r, error=error)
             if r.get("gateway") != ctx.hop:
                 flags = r.get("flags", "")
-                require(r.get("destination") == ctx.target and r.get("interface") == ctx.iface
-                        and all(x in flags for x in ("HOST", "IFSCOPE", "WASCLONED")),
-                        "INVALID: cannot safely remove route")
+                if (r.get("destination") != ctx.target or r.get("interface") != ctx.iface
+                        or not all(x in flags for x in ("HOST", "IFSCOPE", "WASCLONED"))):
+                    ctx.traffic_failure(phase, "route", "wrong test route", r,
+                                        error=result.stderr or "cannot safely remove route")
                 old = str(ipaddress.IPv4Address(r["gateway"]))
                 require(old != ctx.hop, "INVALID: unexpected clone")
-                run("sudo", "-n", "route", "-n", "delete", "-inet", "-host",
-                    "-ifscope", ctx.iface, ctx.target, old)
-        ctx.verify()
+                result = run("sudo", "-n", "route", "-n", "delete", "-inet", "-host",
+                             "-ifscope", ctx.iface, ctx.target, old, check=False)
+                if result.returncode:
+                    ctx.traffic_failure(phase, "route", "wrong test route", r, error=result.stderr)
+        ctx.verify_probe_route(phase, "route")
 
-    def traffic(ctx, blocked=False):
-        ctx.verify()
-        r = run("curl", "--noproxy", "*", "-4sS", "--max-time", "5",
-                "https://" + ctx.target + "/cdn-cgi/trace", check=False)
-        ctx.verify()
+    def traffic_failure(ctx, phase, protocol, reason, route, details=None, error=None):
+        fields = {
+            "expected next hop": ctx.hop,
+            "actual next hop": route.get("gateway"),
+            "expected interface": ctx.iface,
+            "actual interface": route.get("interface"),
+            "expected egress IP": ctx.a.egress,
+            "actual egress IP": None,
+            "exit": None,
+            "network error": None,
+            "elapsed": None,
+        }
+        if protocol in ("TCP", "route"):
+            fields.update(dict.fromkeys(("connect", "TLS complete", "total", "HTTP")))
+        if protocol in ("UDP", "route"):
+            fields.update({"expected DNS": ctx.a.dns, "actual DNS": None})
+        fields.update(details or {})
+        if error:
+            fields["network error"] = " / ".join(filter(None, (
+                fields["network error"], network_error(error)
+            )))
+        values = "; ".join(f"{key}={value if value is not None and value != '' else 'unavailable'}"
+                           for key, value in fields.items())
+        raise RuntimeError(f"{ctx.scenario}/{phase} {protocol}: {reason}; {values}")
+
+    def verify_probe_route(ctx, phase, protocol, details=None):
+        route, error = ctx.probe_route()
+        if error or route.get("gateway") != ctx.hop or route.get("interface") != ctx.iface:
+            ctx.traffic_failure(phase, protocol, "wrong test route", route, details, error)
+        return route
+
+    def traffic(ctx, blocked=False, *, phase="recovered"):
         if blocked:
-            require(r.returncode == 28 and not r.stdout, "FAIL/INVALID: TCP not a clean timeout")
-        else:
-            require(r.returncode == 0 and "ip=" + ctx.a.egress in r.stdout.splitlines(), "FAIL: TCP egress")
-        ctx.verify()
-        r = run("dig", "@" + ctx.target, "example.com", "A", "+notcp", "+ignore",
-                "+time=3", "+tries=1", "+short", check=False)
-        ctx.verify()
+            phase = "blocked"
+        probes = (
+            ("TCP", ("curl", "-q", "--noproxy", "*", "-4sS", "--max-time", "5", "--write-out",
+                     "\nHIL_CURL %{http_code} %{time_connect} %{time_appconnect} %{time_total}",
+                     "https://" + ctx.target + "/cdn-cgi/trace"), ctx.tcp_result),
+            ("UDP", ("dig", "@" + ctx.target, "example.com", "A", "+notcp", "+ignore",
+                     "+time=3", "+tries=1", "+short"), ctx.udp_result),
+        )
+        egress = None
+        for protocol, command, interpret in probes:
+            details = {"actual egress IP": egress}
+            ctx.verify_probe_route(phase, protocol, details)
+            start = time.monotonic()
+            try:
+                result = run(*command, check=False)
+            except (OSError, sp.TimeoutExpired) as e:
+                details["elapsed"] = f"{time.monotonic() - start:.3f}s"
+                route = ctx.verify_probe_route(phase, protocol, details)
+                ctx.traffic_failure(phase, protocol, "probe could not complete", route, details, str(e))
+            details.update({"exit": result.returncode, "elapsed": f"{time.monotonic() - start:.3f}s"})
+            reason = interpret(result, blocked, details)
+            route = ctx.verify_probe_route(phase, protocol, details)
+            if reason:
+                ctx.traffic_failure(phase, protocol, reason, route, details)
+            egress = details["actual egress IP"]
+
+    def tcp_result(ctx, result, blocked, details):
+        body, separator, metrics = result.stdout.rpartition("\nHIL_CURL ")
+        if not separator:
+            body = result.stdout
+        fields = re.fullmatch(r"(\d{3}) (\d+\.\d+) (\d+\.\d+) (\d+\.\d+)\s*", metrics)
+        ips = [ip for line in body.splitlines() if line.startswith("ip=")
+               if (ip := ipv4_or_none(line[3:]))]
+        details.update({"actual egress IP": ",".join(ips), "network error": network_error(result.stderr)})
+        if fields:
+            http, connect, tls, total = fields.groups()
+            details.update({"HTTP": http if http != "000" else None,
+                            "connect": f"{connect}s" if float(connect) else None,
+                            "TLS complete": f"{tls}s" if float(tls) else None, "total": f"{total}s"})
         if blocked:
-            require(r.returncode == 9 and "no servers could be reached" in r.stdout + r.stderr,
-                    "FAIL/INVALID: UDP not a clean timeout")
-        else:
-            require(r.returncode == 0 and set(r.stdout.split()) == set(ctx.a.dns.split(",")), "FAIL: UDP answer")
+            if body or (fields and (http != "000" or float(connect) or float(tls))):
+                return "unexpected TCP response with Kill Switch active"
+            if result.returncode != 28 or not fields:
+                return "Kill Switch TCP probe did not produce a clean timeout"
+            return None
+        if result.returncode == 28:
+            return "TCP timeout"
+        if result.returncode in (35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91, 98):
+            return "TLS error"
+        if result.returncode == 22 or (fields and http != "000" and not http.startswith("2")):
+            return "HTTP error"
+        if result.returncode != 0:
+            return "TCP probe error"
+        if not fields or http == "000":
+            return "HTTP status unavailable"
+        if ips != [ctx.a.egress]:
+            return "wrong egress IP"
+        return None
+
+    def udp_result(ctx, result, blocked, details):
+        answers = result.stdout.split()
+        dns = [line.strip() for line in result.stdout.splitlines()
+               if ipv4_or_none(line.strip()) or re.fullmatch(r"(?:[A-Za-z0-9_-]{1,63}\.)+", line.strip())]
+        details["actual DNS"] = ",".join(dns) or ("no answers" if result.returncode == 0 else None)
+        timeout = result.returncode == 9 and "no servers could be reached" in result.stdout + result.stderr
+        messages = [line for line in result.stdout.splitlines() if line.startswith(";;")]
+        details["network error"] = network_error("\n".join([result.stderr, *messages]))
+        if blocked:
+            if dns or result.returncode == 0:
+                return "unexpected DNS response with Kill Switch active"
+            return None if timeout else "Kill Switch UDP probe did not produce a clean timeout"
+        if timeout:
+            return "DNS timeout"
+        if result.returncode != 0:
+            return "DNS probe error"
+        if set(answers) != set(ctx.a.dns.split(",")):
+            return "wrong DNS answer"
+        return None
 
     def pid(ctx, name):
         if name != "xray-lite":
@@ -180,12 +302,22 @@ class Context:
             require("-j XLG2_FORWARD" in ctx.root(tool + " -S FORWARD"), "FAIL: missing guard hook")
             require("-j DROP" in ctx.root(tool + " -S XLG2_FORWARD"), "FAIL: missing DROP")
 
-    def ready(ctx, old=0):
+    def check_low_latency(ctx, status, *, running=True):
+        expected = ctx.settings["low_latency"]
+        saved = status["settings"].get("low_latency")
+        require(saved is expected, f"FAIL: Low Latency setting changed (expected {expected}, got {saved})")
+        if running and expected:
+            mode = status.get("low_latency", "unavailable")
+            require(mode == "verified", f"FAIL: Low Latency after recovery (expected verified, got {mode})")
+
+    def ready(ctx, old=0, *, verify_low_latency=False):
         end = time.monotonic() + 60
         while time.monotonic() < end:
             s = ctx.xl("status")
             if s.get("state") == "running" and s.get("xray_pid", 0) not in (0, old):
                 require(all(s.get(k) for k in ("guard_ipv4","guard_ipv6","capture","policy_routing","listeners")), "FAIL: incomplete readiness")
+                if verify_low_latency:
+                    ctx.check_low_latency(s)
                 return s
             time.sleep(2)
         raise RuntimeError("FAIL: recovery timeout")
@@ -206,22 +338,26 @@ class Context:
         ctx.xl("configure", json.dumps(settings))
         require(ctx.xl("status")["settings"]["autostart"] == enabled, "FAIL: autostart setting")
 
-    def refresh_route(ctx, status=None):
+    def refresh_route(ctx, status=None, *, phase="recovered"):
         if status is None:
             status = ctx.xl("status")
         new = str(ipaddress.IPv4Address(status["lan"]["address"]))
         if not ctx.hop:
             ctx.hop = new
-            ctx.iface = ctx.route().get("interface", "")
-            require(bool(ctx.iface), "INVALID: no interface")
+            route, error = ctx.probe_route()
+            ctx.iface = route.get("interface", "")
+            if error or not ctx.iface:
+                ctx.traffic_failure(phase, "route", "wrong test route", route, error=error or "no interface")
         elif new != ctx.hop:
-            require(ctx.owned, "INVALID: Pixel IP changed; existing route is not owned by runner")
-            ctx.verify()
+            route = ctx.verify_probe_route(phase, "route")
+            if not ctx.owned:
+                ctx.traffic_failure(phase, "route", "wrong test route", route,
+                                    error=f"Pixel address changed to {new}; existing route is not owned by runner")
             run("sudo", "-n", "route", "-n", "delete", "-inet", "-host", ctx.target, ctx.hop)
             ctx.owned = False
             ctx.hop = new
         ctx.validate_source()
-        ctx.prepare()
+        ctx.prepare(phase)
 
     def boot(ctx):
         old = ctx.root("cat /proc/sys/kernel/random/boot_id")

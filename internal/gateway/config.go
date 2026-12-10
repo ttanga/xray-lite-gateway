@@ -42,7 +42,7 @@ type Settings struct {
 }
 
 func defaults() Settings {
-	return Settings{Schema: schema, LAN: LAN{Port: 15080}}
+	return Settings{Schema: schema, LAN: LAN{Port: 15080}, LowLatency: true}
 }
 
 func prefix(value string) (netip.Prefix, bool) {

@@ -380,7 +380,7 @@ private fun NetworkSettings(status: JSONObject, enabled: Boolean, submit: (JSONO
     var source by remember(config) { mutableStateOf(lan?.optString("source").orEmpty()) }
     var destination by remember(config) { mutableStateOf(lan?.optString("destination").orEmpty()) }
     var autostart by remember(config) { mutableStateOf(saved?.optBoolean("autostart") == true) }
-    var lowLatency by remember(config) { mutableStateOf(saved?.optBoolean("low_latency") == true) }
+    var lowLatency by remember(config) { mutableStateOf(saved?.optBoolean("low_latency", true) ?: true) }
     Text("LAN settings", style = MaterialTheme.typography.headlineSmall)
     run {
         OutlinedTextField(iface, { iface = it }, label = { Text("LAN interface (blank for Wi-Fi)") },

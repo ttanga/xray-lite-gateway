@@ -25,10 +25,11 @@ def run_test(ctx):
     require(s["guard_ipv4"] and s["guard_ipv6"], "FAIL: incomplete guards after stopped boot")
     require(not any(s[k] for k in ("xray_pid", "capture", "policy_routing", "listener_guard")),
             "FAIL: active Xray or VPN networking after stopped boot")
-    ctx.refresh_route(s)
+    ctx.check_low_latency(s, running=False)
+    ctx.refresh_route(s, phase="blocked")
     ctx.traffic(blocked=True)
     require(not ctx.pid("xray"), "FAIL: Xray started during stopped traffic probes")
     ctx.xl("start")
-    ctx.refresh_route(ctx.ready())
+    ctx.refresh_route(ctx.ready(verify_low_latency=True))
     ctx.traffic()
     ctx.configure_autostart(False)
