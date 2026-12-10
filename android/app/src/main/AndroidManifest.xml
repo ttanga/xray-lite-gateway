@@ -12,5 +12,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name="com.journeyapps.barcodescanner.CaptureActivity"
+            android:screenOrientation="portrait"
+            android:exported="false"
+            xmlns:tools="http://schemas.android.com/tools"
+            tools:replace="android:screenOrientation" />
     </application>
 </manifest>
