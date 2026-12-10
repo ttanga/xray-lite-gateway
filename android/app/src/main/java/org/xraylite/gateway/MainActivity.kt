@@ -263,11 +263,13 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                                         val inUse = running && member == actual
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Text(if (inUse) "●" else if (index == 0) "○" else "↓", color = if (inUse) green else MaterialTheme.colorScheme.onSurfaceVariant)
-                                            Text(member, color = if (inUse) green else MaterialTheme.colorScheme.onSurface)
+                                            Text(member, color = if (inUse) green else MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
+                                            if (inUse) ProfileLatency(status, member)
                                         }
                                     }
                                     if (running && actual.isNotBlank() && actual !in members) Text(actual, color = green)
                                 }
+                                if (running && shownChain.isBlank()) ProfileLatency(status, actual)
                                 if (running && actual.isNotBlank()) status.optJSONObject("profile_servers")?.optString(actual)?.takeIf { it.isNotBlank() }?.let {
                                     Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                                 }
@@ -354,6 +356,14 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
         }
     }
     }
+}
+
+@Composable
+private fun ProfileLatency(status: JSONObject, name: String) {
+    val ms = status.optJSONObject("profile_latency_ms")?.optLong(name, 0L) ?: 0L
+    if (ms > 0) Text("$ms ms", style = MaterialTheme.typography.labelMedium,
+        color = androidx.compose.ui.graphics.Color(0xFF48B981),
+        modifier = Modifier.semantics { contentDescription = "Last successful VPN HTTP check: $ms milliseconds" })
 }
 
 @Composable
@@ -498,6 +508,7 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                     Text(profile, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     status.optJSONObject("profile_servers")?.optString(profile)?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
+                ProfileLatency(status, profile)
                 IconButton(onClick = { submit(Action.PROBE, JSONObject().put("name", profile)) {} }, enabled = enabled, modifier = Modifier.size(40.dp).semantics { contentDescription = "Check $profile" }) { Text("↻") }
                 IconButton(onClick = { profileMenu = profile }, enabled = enabled, modifier = Modifier.size(48.dp)) { Text("⋮", style = MaterialTheme.typography.headlineSmall) }
             }
@@ -532,6 +543,7 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                             Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 if (index > 0) Text("→")
                                 Text(member, color = if (chain == status.optString("running_chain") && member == running && status.optString("state") == "running") green else MaterialTheme.colorScheme.onSurface)
+                                if (chain == status.optString("running_chain") && member == running) ProfileLatency(status, member)
                             }
                         }
                     }

@@ -41,6 +41,7 @@ type status struct {
 	ProfileHealth map[string]string `json:"profile_health"`
 	ProfileServers map[string]string `json:"profile_servers"`
 	ProfileChecked map[string]time.Time `json:"profile_checked"`
+	ProfileLatencyMS map[string]int64 `json:"profile_latency_ms"`
 	Profiles         []string            `json:"profiles"`
 	ActiveChain      string              `json:"active_chain"`
 	RunningChain     string              `json:"running_chain"`
@@ -469,8 +470,10 @@ func (c *controller) report() status {
 		s.RunningChain = c.chain.name
 		s.ProfileHealth = make(map[string]string)
 		s.ProfileChecked = make(map[string]time.Time)
+		s.ProfileLatencyMS = make(map[string]int64)
 		for i, name := range c.chain.names {
 			if i < len(c.chain.results) { s.ProfileHealth[name] = c.chain.results[i]; if !c.chain.checked[i].IsZero() { s.ProfileChecked[name] = c.chain.checked[i] } }
+			if i < len(c.chain.latencyMS) && c.chain.latencyMS[i] > 0 { s.ProfileLatencyMS[name] = c.chain.latencyMS[i] }
 			if c.auxHealth[i] != nil { s.ProfileHealth[name] = "checking" }
 			if c.health != nil && c.health.index == i { s.ProfileHealth[name] = "checking" }
 		}

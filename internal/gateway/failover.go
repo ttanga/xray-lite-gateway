@@ -111,6 +111,7 @@ type chainRun struct {
 	successes   []int
 	results []string
 	checked []time.Time
+	latencyMS []int64
 	prepared []time.Time
 	cursor      int
 	left        int
@@ -137,6 +138,7 @@ func (chain *chainRun) resetHealth() {
 	clear(chain.successes)
 	chain.results = make([]string, len(chain.names))
 	chain.checked = make([]time.Time, len(chain.names))
+	chain.latencyMS = make([]int64, len(chain.names))
 	chain.prepared = make([]time.Time, len(chain.names))
 }
 
@@ -247,6 +249,7 @@ type healthCheck struct {
 	child  *child
 	cancel context.CancelFunc
 	result chan bool
+	latencyMS int64
 }
 
 func (c *controller) cancelAux(preparationOnly bool) {
@@ -282,7 +285,10 @@ func (c *controller) startHealthCheck(now time.Time) {
 	c.health = check
 	go func() {
 		defer cancel()
-		check.result <- probeHTTPS(ctx, socket, healthURL, healthRoots())
+		started := time.Now()
+		healthy := probeHTTPS(ctx, socket, healthURL, healthRoots())
+		check.latencyMS = max(1, time.Since(started).Milliseconds())
+		check.result <- healthy
 	}()
 }
 
@@ -296,6 +302,7 @@ func (c *controller) finishHealthCheck(now time.Time, check *healthCheck, health
 		return false
 	}
 	c.recordHealth(now, check.index, healthy)
+	if healthy { c.chain.latencyMS[check.index] = check.latencyMS } else { c.chain.latencyMS[check.index] = 0 }
 	exhausted := c.chain.exhausted
 	changed := c.applyProbe(now, check.index, check.active, healthy)
 	if check.active && !healthy && c.chain.active >= 0 && c.chain.failures > 0 {
@@ -376,7 +383,13 @@ func (c *controller) startAux(index int, manual bool) {
 	check := &healthCheck{index:index, manual:manual, child:c.child, cancel:cancel, result:make(chan bool,1)}
 	c.auxHealth[index] = check
 	socket := probeSocket(c.run,index)
-	go func(){ defer cancel(); check.result <- probeHTTPS(ctx,socket,healthURL,healthRoots()) }()
+	go func(){
+		defer cancel()
+		started := time.Now()
+		healthy := probeHTTPS(ctx,socket,healthURL,healthRoots())
+		check.latencyMS = max(1, time.Since(started).Milliseconds())
+		check.result <- healthy
+	}()
 }
 
 func (c *controller) collectAux(now time.Time) bool {
@@ -388,6 +401,7 @@ func (c *controller) collectAux(now time.Time) bool {
 			check.cancel()
 			if c.chain == nil || check.child != c.child || !check.child.running() || c.waitingNetwork { continue }
 			c.recordHealth(now,i,healthy)
+			if healthy { c.chain.latencyMS[i] = check.latencyMS } else { c.chain.latencyMS[i] = 0 }
 			if !check.manual && c.chain.failures > 0 && i > c.chain.active {
 				if healthy { c.chain.prepared[i] = now } else { c.chain.prepared[i] = time.Time{} }
 			}
