@@ -109,6 +109,7 @@ private fun GatewayScreen(root: RootClient) {
     }
     val status = screen.status
     val installed = status != null
+    val updatesAvailable = root.updateAvailable(status)
     val running = screen.state == "running"
     val desired = status?.optBoolean("desired_running") == true
     val active = status?.optString("active_profile").orEmpty()
@@ -146,10 +147,20 @@ private fun GatewayScreen(root: RootClient) {
         topBar = {
             TopAppBar(title = { Text("Xray Lite Gateway") }, navigationIcon = {
                 Box {
-                    IconButton(onClick = { menu = true }) { Text("☰", style = MaterialTheme.typography.headlineSmall) }
+                    IconButton(onClick = { menu = true }) {
+                        Box {
+                            Text("☰", style = MaterialTheme.typography.headlineSmall)
+                            if (updatesAvailable) Box(Modifier.align(Alignment.TopEnd).offset(x = 5.dp, y = (-2).dp)) { UpdateDot() }
+                        }
+                    }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        for (item in listOf("Diagnostics", "Check for updates", "About")) {
-                            DropdownMenuItem(text = { Text(item) }, onClick = { menu = false; page = item })
+                        for (item in listOf("Diagnostics", "About")) {
+                            DropdownMenuItem(text = {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(item)
+                                    if (item == "About" && updatesAvailable) UpdateDot()
+                                }
+                            }, onClick = { menu = false; page = item })
                         }
                     }
                 }
@@ -226,20 +237,27 @@ private fun GatewayScreen(root: RootClient) {
                     OutlinedButton(onClick = { run(Action.STATUS) }, enabled = !busy) { Text("Refresh") }
                 }
                 "About" -> {
-                    Text("Xray Lite Gateway", style = MaterialTheme.typography.headlineSmall)
-                    Text("App: " + (LocalContext.current.packageManager.getPackageInfo(LocalContext.current.packageName, 0).versionName ?: "Unknown"))
+                    val context = LocalContext.current
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        androidx.compose.foundation.Image(
+                            painter = androidx.compose.ui.res.painterResource(R.drawable.ic_gateway),
+                            contentDescription = null, modifier = Modifier.size(56.dp))
+                        Text("Xray Lite Gateway", style = MaterialTheme.typography.headlineSmall)
+                    }
+                    Text("App: " + (context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "Unknown"))
                     Text("Gateway Core: ${status?.optString("gateway_version").orEmpty().ifBlank { "Unknown" }}")
                     Text("Xray Core: ${status?.optString("xray_version").orEmpty().ifBlank { "Unknown" }}")
-                }
-                "Check for updates" -> {
-                    Text("App updates", style = MaterialTheme.typography.titleLarge)
-                    if (root.updateAvailable(status)) {
-                        Text("Bundled component versions differ from the installed versions.")
-                        OutlinedButton(onClick = { confirmation = Action.UPDATE }, enabled = !busy) {
-                            Text("Update bundled components")
+                    HorizontalDivider()
+                    Text("Component updates", style = MaterialTheme.typography.titleLarge)
+                    if (updatesAvailable) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            UpdateDot()
+                            Text("Bundled component update available")
                         }
+                        Button(onClick = { confirmation = Action.UPDATE }, enabled = !busy,
+                            modifier = Modifier.fillMaxWidth()) { Text("Install updates") }
                     } else if (installed) {
-                        Text("Bundled components are installed.")
+                        Text("Installed components match this APK.")
                     } else {
                         Text("Component versions are unavailable.")
                         if (screen.state in setOf("unavailable", "setup_failed", "incompatible", "repair")) {
@@ -248,10 +266,20 @@ private fun GatewayScreen(root: RootClient) {
                             }
                         }
                     }
+                    OutlinedButton(onClick = { run(Action.STATUS) }, enabled = !busy && root.hasToken(),
+                        modifier = Modifier.fillMaxWidth()) { Text("Check for updates") }
+                    Text("Checks the components bundled in this APK, not online releases.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
     }
+}
+
+@Composable
+private fun UpdateDot() {
+    Surface(color = androidx.compose.ui.graphics.Color(0xFFE53935), shape = CircleShape,
+        modifier = Modifier.size(9.dp).semantics { contentDescription = "Update available" }) {}
 }
 
 @Composable
