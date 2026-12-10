@@ -3,11 +3,12 @@ package org.xraylite.gateway
 import android.os.Bundle
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.MoreVert
@@ -205,7 +206,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
             NavigationBar {
                 for (item in listOf("Home", "Profiles", "Settings")) {
                     NavigationBarItem(selected = page == item, onClick = { page = item },
-                        icon = { Icon(when(item) { "Home" -> Icons.Filled.Home; "Profiles" -> Icons.Filled.VpnKey; else -> Icons.Filled.Settings }, contentDescription = null, modifier = Modifier.size(28.dp)) }, label = { Text(item) })
+                        icon = { Icon(when(item) { "Home" -> Icons.Filled.Home; "Profiles" -> Icons.Filled.Dns; else -> Icons.Filled.Settings }, contentDescription = null, modifier = Modifier.size(28.dp)) }, label = { Text(item) })
                 }
             }
         }
@@ -451,6 +452,7 @@ private fun UpdateDot() {
 private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSONObject?, (ScreenState) -> Unit) -> Unit) {
     var addMenu by remember { mutableStateOf(false) }
     var expandedProfiles by remember { mutableStateOf(setOf<String>()) }
+    var expandedChains by remember { mutableStateOf(setOf<String>()) }
     var profileMenu by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf(false) }
@@ -594,10 +596,10 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
         }
         for (chain in chainNames) {
             val selected = chain == activeChain
-            OutlinedCard(Modifier.fillMaxWidth(), border = androidx.compose.foundation.BorderStroke(if (selected) 2.dp else 1.dp,
+            OutlinedCard(Modifier.fillMaxWidth().clickable { expandedChains = if (chain in expandedChains) expandedChains - chain else expandedChains + chain }, border = androidx.compose.foundation.BorderStroke(if (selected) 2.dp else 1.dp,
                 if (selected) green else MaterialTheme.colorScheme.outlineVariant)) {
                 Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) { Text(chain, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f)); Box(Modifier.width(80.dp), contentAlignment = Alignment.Center) { if (chain == status.optString("running_chain")) ProfileLatency(status, running) }; IconButton(onClick = { editingChain = chain }, enabled = enabled, modifier = Modifier.size(48.dp)) { Icon(Icons.Filled.MoreVert, "Edit chain") } }
+                    Row(verticalAlignment = Alignment.CenterVertically) { Text(chain, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f)); Box(Modifier.width(80.dp), contentAlignment = Alignment.Center) { if (chain == status.optString("running_chain")) ProfileLatency(status, running) }; IconButton(onClick = { editingChain = chain }, enabled = enabled, modifier = Modifier.size(48.dp)) { Icon(Icons.Filled.Edit, "Edit chain") } }
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -611,6 +613,9 @@ private fun Profiles(status: JSONObject, enabled: Boolean, submit: (Action, JSON
                         }
                     }
 
+                    if (chain in expandedChains) {
+                        TrafficPanel(status, null, chains.optJSONArray(chain).strings())
+                    }
                 }
             }
         }
@@ -741,9 +746,9 @@ private fun NetworkSettings(status: JSONObject, enabled: Boolean, submit: (JSONO
 }
 
 @Composable
-private fun TrafficPanel(status: JSONObject, profile: String?) {
+private fun TrafficPanel(status: JSONObject, profile: String?, chainMembers: List<String>? = null) {
     val traffic = status.optJSONObject("traffic")
-    val names = if (profile != null) listOf(profile) else traffic?.keys()?.asSequence()?.toList().orEmpty()
+    val names = chainMembers?.distinct() ?: if (profile != null) listOf(profile) else traffic?.keys()?.asSequence()?.toList().orEmpty()
     fun total(key: String): Long = names.sumOf { traffic?.optJSONObject(it)?.optLong(key) ?: 0L }
     fun bytes(value: Long): String = when {
         value >= 1000000000L -> String.format(java.util.Locale.US, "%.2f GB", value / 1e9)
@@ -753,7 +758,7 @@ private fun TrafficPanel(status: JSONObject, profile: String?) {
     }
     fun speed(value: Long) = String.format(java.util.Locale.US, "%.2f Mbps", value * 8.0 / 1e6)
     HorizontalDivider()
-    if (traffic == null || (profile != null && !traffic.has(profile))) {
+    if (traffic == null || ((profile != null || chainMembers != null) && names.none { traffic.has(it) })) {
         Text("Traffic statistics unavailable", style = MaterialTheme.typography.bodySmall)
      } else Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         Column(Modifier.weight(1f).fillMaxWidth(), horizontalAlignment = Alignment.Start) {
@@ -773,13 +778,19 @@ private fun TrafficPanel(status: JSONObject, profile: String?) {
             Text(speed(total("up_rate")), style = MaterialTheme.typography.bodyLarge)
         }
     }
-    if (profile == null) {
+    if (profile == null && chainMembers == null) {
         val sec = status.optLong("uptime_seconds")
         Text("Uptime: " + String.format(java.util.Locale.US, "%02d:%02d:%02d", sec / 3600, sec / 60 % 60, sec % 60))
-    } else status.optJSONObject("checks")?.optJSONObject(profile)?.let {
-        val ok = it.optLong("ok")
-        Text("Checks: $ok successful / ${it.optLong("failed")} failed")
-        if (ok > 0) Text("Average latency: ${it.optLong("total_ms") / ok} ms")
+    } else {
+        val checks = status.optJSONObject("checks")
+        val samples = names.mapNotNull { checks?.optJSONObject(it) }
+        if (samples.isNotEmpty()) {
+            val ok = samples.sumOf { it.optLong("ok") }
+            val failed = samples.sumOf { it.optLong("failed") }
+            Text("Checks: $ok successful / $failed failed")
+            if (ok > 0) Text("Average latency: ${samples.sumOf { it.optLong("total_ms") } / ok} ms")
+        } else Text("Check statistics unavailable", style = MaterialTheme.typography.bodySmall)
+        if (chainMembers != null) Text("Combined member statistics · not exclusive to this chain", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -790,7 +801,7 @@ private fun VpnChoiceCard(name: String, chain: Boolean, selected: Boolean, statu
         border = androidx.compose.foundation.BorderStroke(if (selected) 2.dp else 1.dp, if (selected) green else MaterialTheme.colorScheme.outlineVariant)) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Icon(if (chain) Icons.Filled.Link else Icons.Filled.VpnKey, null, tint = if (selected) green else MaterialTheme.colorScheme.onSurfaceVariant)
+                Icon(if (chain) Icons.Filled.Link else Icons.Filled.Dns, null, tint = if (selected) green else MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                 if (selected) Icon(Icons.Filled.CheckCircle, "Selected", tint = green)
             }
