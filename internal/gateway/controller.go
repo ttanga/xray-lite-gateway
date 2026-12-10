@@ -344,9 +344,9 @@ func (c *controller) start() error {
 		return errors.Join(err, c.quiesceCapture(&p))
 	}
 	if c.pid() == 0 {
-		var sockets []string
+		// Both standalone and chain configurations expose the stats API socket.
+		sockets := []string{filepath.Join(c.run, routeSocket)}
 		if chain != nil {
-			sockets = append(sockets, filepath.Join(c.run, routeSocket))
 			for i := range chain.profiles {
 				sockets = append(sockets, probeSocket(c.run, i))
 			}
