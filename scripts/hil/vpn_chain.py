@@ -1,6 +1,7 @@
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 import ipaddress
+import json
 import re
 import shlex
 import subprocess
@@ -13,6 +14,7 @@ HOOK = f"-A OUTPUT -j {CHAIN}"
 CREATE = f"-N {CHAIN}"
 GUARDS = ("guard_ipv4", "guard_ipv6")
 HEALTH_INTERVAL = 15  # Controller standby result lifetime, in seconds.
+HEALTH_TIMEOUT = 5
 
 
 @dataclass(frozen=True)
@@ -250,6 +252,9 @@ def wait_transition(ctx, before, reason, profile, pid):
     def transitioned():
         s = ctx.xl("status")
         require_pid(s, pid)
+        if reason == "failover" and s["state"] == "waiting_vpn":
+            require(not s["capture"] and all(s.get(key) for key in GUARDS),
+                    "FAIL: LAN protection was interrupted while waiting for standby")
         event = next((e for e in reversed(s["failover_events"]) if event_key(e) not in previous
                       and e["chain"] == ctx.vpn_chain.name and e["reason"] == reason
                       and e.get("profile", "") == profile), None)
@@ -266,13 +271,42 @@ def moment(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def standby_routes(ctx):
+    run_dir = ctx.base.removesuffix("bin/") + "run"
+    binary = shlex.quote(ctx.base + "xray")
+    server = shlex.quote("unix://" + run_dir + "/route.sock")
+    result = {}
+    try:
+        rules = json.loads(ctx.root(f"{binary} api lsrules -s {server} -t 2 -json"))["rules"]
+        result["rules"] = {rule["ruleTag"]: rule["tag"] for rule in rules
+                           if re.fullmatch(r"lan|health-(?:[01]-)?\d+", rule["ruleTag"])
+                           and re.fullmatch(r"block|vpn-(?:[01]-)?\d+", rule["tag"])}
+    except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        result["rules_error"] = "Xray route readback unavailable"
+    try:
+        names = ctx.root("ls -1 " + shlex.quote(run_dir)).splitlines()
+        result["health_sockets"] = [name for name in names if re.fullmatch(r"health-(?:[01]-)?\d+\.sock", name)]
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        result["sockets_error"] = "Xray runtime listing unavailable"
+    return result
+
+
 def early_standby(ctx, before, pid):
     chain = ctx.vpn_chain
     primary, backup = chain.primary.profile, chain.backup.profile
     old_times = before.get("profile_checked") or {}
+    observed = []
+
+    def record(status):
+        snapshot = {key: status.get(key) for key in
+                    ("active_probe_failures", "profile_health", "profile_checked", "profile_probe_kinds",
+                     "running_profile", "state", "xray_pid", "failover_events")}
+        if not observed or snapshot != observed[-1]["status"]:
+            observed.append({"at": datetime.now(timezone.utc).isoformat(), "status": snapshot})
 
     def prepared():
         s = ctx.xl("status")
+        record(s)
         require_pid(s, pid)
         require(s["running_profile"] == primary and s["active_probe_failures"] <= 1,
                 "FAIL: no successful standby probe observed after the first primary failure")
@@ -286,18 +320,49 @@ def early_standby(ctx, before, pid):
             return checked[backup]
         return None
 
-    return ctx.wait_for(prepared, 35, "standby probe after first primary failure")
+    record(before)
+    try:
+        return ctx.wait_for(prepared, 35, "standby probe after first primary failure")
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        print("VPN_CHAIN_STANDBY_DIAGNOSTICS", json.dumps({
+            "profiles_in_handler_order": [primary, backup],
+            "observations": observed,
+            "xray": standby_routes(ctx),
+        }), flush=True)
+        raise
 
 
 def verify_prepared_failover(before, after, event, primary, early):
     previous = {event_key(e) for e in before["failover_events"]}
-    failed = next((e for e in reversed(after["failover_events"]) if event_key(e) not in previous
-                   and e["chain"] == event["chain"] and e["reason"] == "profile_failed"
-                   and e.get("profile") == primary and moment(e["time"]) <= moment(event["time"])), None)
+    failures = [e for e in after["failover_events"] if event_key(e) not in previous
+                and e["chain"] == event["chain"] and e["reason"] == "profile_failed"]
+    failed = next((e for e in reversed(failures)
+                   if e.get("profile") == primary and moment(e["time"]) <= moment(event["time"])), None)
     used = event.get("prepared_at")
-    require(failed and used, "FAIL: failover did not report consuming a standby probe at the failure threshold")
-    age = (moment(failed["time"]) - moment(used)).total_seconds()
-    require(moment(early) <= moment(used) and 0 < age <= HEALTH_INTERVAL,
-            f"FAIL: failover used an unexpected standby result ({used}, age {age:.3f}s)")
+    age = None
+    try:
+        require(failed and used, "FAIL: failover did not report consuming a standby probe at the failure threshold")
+        used_at, failed_at, applied_at = moment(used), moment(failed["time"]), moment(event["time"])
+        # Concurrent standby can finish after the third active failure.
+        # A completion after the threshold must still predate route activation.
+        age = (failed_at - used_at).total_seconds()
+        waited = (used_at - failed_at).total_seconds()
+        fresh = (0 < age <= HEALTH_INTERVAL or
+                 0 <= waited <= HEALTH_TIMEOUT and 0 <= (applied_at - used_at).total_seconds() <= HEALTH_INTERVAL)
+        require(moment(early) <= used_at <= applied_at and fresh,
+                f"FAIL: failover used an unexpected standby result ({used}, age {age:.3f}s)")
+    except RuntimeError:
+        print("VPN_CHAIN_PREPARED_FAILOVER_DIAGNOSTICS", json.dumps({
+            "profile_failed_events": failures,
+            "matched_profile_failed": failed,
+            "failover_event": event,
+            "early_standby_at": early,
+            "prepared_age_seconds": age,
+            "active_probe_failures": after.get("active_probe_failures"),
+            "profile_health": after.get("profile_health"),
+            "profile_checked": after.get("profile_checked"),
+            "profile_probe_kinds": after.get("profile_probe_kinds"),
+        }), flush=True)
+        raise
     print(f"Standby probe completed at {early} after first failure; failover used {used} (age {age:.3f}s)",
           flush=True)

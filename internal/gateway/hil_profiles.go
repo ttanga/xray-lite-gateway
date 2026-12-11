@@ -33,7 +33,7 @@ func (c *controller) cloneProfile(data []byte) error {
 	if _, exists := profiles.Entries[req.Name]; exists {
 		return errors.New("VPN profile already exists")
 	}
-	if len(profiles.Entries) >= 32 {
+	if len(profiles.Entries) >= maxProfiles {
 		return errors.New("profile store is full")
 	}
 	profile.Server, profile.Port = addr.String(), req.Port

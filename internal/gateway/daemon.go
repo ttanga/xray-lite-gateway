@@ -167,7 +167,15 @@ func controllerLoop(c *controller, queue <-chan operation, ticks <-chan time.Tim
 		if check != nil {
 			healthResult = check.result
 		}
+		sw := c.switching
+		var prepared <-chan switchPreparation
+		if sw != nil {
+			prepared = sw.result
+		}
 		select {
+		case result := <-prepared:
+			c.finishSwitch(sw, result)
+			snapshot = c.report()
 		case op := <-queue:
 			if op.context.Err() != nil {
 				continue
@@ -202,11 +210,16 @@ func controllerLoop(c *controller, queue <-chan operation, ticks <-chan time.Tim
 			}
 			lastRetry, lastFailure := c.retryAt, c.failure
 			changed := c.maintain(now, sample, snapshot)
-			auxChanged := c.collectAux(now)
+			auxChanged := c.collectAux()
 			statsChanged := c.pollTraffic(now)
+			cleanupChanged := sample && c.cleanupSwitch()
 
-			c.startHealthCheck(now)
-			if statsChanged || auxChanged || changed || lastRetry != c.retryAt || lastFailure != c.failure || snapshot.PID != c.pid() {
+			probeAt := now
+			if c.chain != nil && c.chain.waitingStandby {
+				probeAt = time.Now()
+			}
+			probeChanged := c.startHealthCheck(probeAt)
+			if probeChanged || cleanupChanged || statsChanged || auxChanged || changed || lastRetry != c.retryAt || lastFailure != c.failure || snapshot.PID != c.pid() {
 				snapshot = c.report()
 			}
 		}

@@ -36,9 +36,10 @@ def main():
         if path.name.startswith("_"):
             continue
         test = importlib.import_module("hil.tests." + path.stem)
-        if test.NAME in tests:
-            raise RuntimeError("Duplicate test " + test.NAME)
-        tests[test.NAME] = test
+        for scenario in getattr(test, "SCENARIOS", (test,)):
+            if scenario.NAME in tests:
+                raise RuntimeError("Duplicate test " + scenario.NAME)
+            tests[scenario.NAME] = scenario
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", nargs="?", choices=["quick", "full", "recovery"], default="full")
     p.add_argument("--list", action="store_true")
@@ -73,7 +74,7 @@ def main():
         for t in selected:
             print(t.NAME, ",".join(t.GROUPS), "disruptive" if t.DISRUPTIVE else "")
         return 0
-    if only and any(t.DISRUPTIVE for t in selected) and not a.disruptive:
+    if (only or group == "vpn_switching") and any(t.DISRUPTIVE for t in selected) and not a.disruptive:
         p.error("--disruptive required")
     config = json.loads(a.config.read_text()) if a.config.exists() else {}
     a.serial = a.serial or config.get("serial", "27081JEGR16707")
@@ -81,6 +82,8 @@ def main():
     if pending.exists() or pending.is_symlink():
         p.error(f"VPN chain rollback pending; use --recover-vpn-chain '{pending}'")
     chain_selected = any(getattr(t, "NEEDS_VPN_CHAIN", False) for t in selected)
+    a.legacy_vpn_chain = any(getattr(t, "NEEDS_VPN_CHAIN", False) and
+                             not getattr(t, "VPN_SWITCHING", False) for t in selected)
     a.vpn_chain = None
     if chain_selected and a.disruptive:
         if "vpn_chain" in config:
@@ -88,7 +91,7 @@ def main():
                 a.vpn_chain = VpnChain.from_config(config, a.serial)
             except (KeyError, TypeError, ValueError, RuntimeError) as e:
                 p.error(f"invalid vpn_chain config: {e}")
-        elif only or group == "vpn-chain":
+        elif only or group in ("vpn-chain", "vpn_switching"):
             p.error("VPN chain scenarios require vpn_chain config")
     a.egress = a.egress or config.get("expected_egress") or (a.vpn_chain.primary.egress if a.vpn_chain else None)
     a.dns = a.dns or config.get("dns", "104.20.23.154,172.66.147.243")
@@ -114,7 +117,7 @@ def main():
             start = time.monotonic()
             ctx.scenario = stage
             print("START", stage, flush=True)
-            if getattr(t, "NEEDS_VPN_CHAIN", False):
+            if getattr(t, "NEEDS_VPN_CHAIN", False) and not getattr(t, "VPN_SWITCHING", False):
                 ctx.prepare_vpn_chain()
             if t.NEEDS_ROUTE:
                 ctx.prepare_test_route()

@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hil.context import Context
-from hil.tests import vpn_chain_failover, vpn_chain_restart_cleanup
+from hil.tests import vpn_chain_failover, vpn_chain_restart_cleanup, vpn_switching
 from hil.vpn_chain import CHAIN, CREATE, HOOK, VPNFirewall, VpnChain, early_standby, verify_prepared_failover
 from hil.vpn_session import VPNSession, read_rollback
 
@@ -91,6 +91,36 @@ class VPNChainTest(unittest.TestCase):
             self.chain.preflight(ctx, status)
         ctx.root.assert_not_called()
 
+    def test_early_standby_timeout_reports_checks_and_routes_without_credentials(self):
+        ctx = Mock(vpn_chain=self.chain, base="/test/bin/")
+        before = {"state": "running", "running_profile": "primary", "xray_pid": 200,
+                  "active_probe_failures": 0, "failover_events": [], "edit_link": "secret"}
+        checking = {**before, "active_probe_failures": 1,
+                    "profile_health": {"primary": "unavailable", "backup": "checking"}}
+        unavailable = {**checking, "profile_health": {"primary": "unavailable", "backup": "unavailable"},
+                       "profile_probe_kinds": {"primary": "active", "backup": "standby"},
+                       "profile_checked": {"primary": "2026-12-10T10:00:00Z", "backup": "2026-12-10T10:00:05Z"}}
+        ctx.xl.side_effect = [checking, unavailable]
+        ctx.root.side_effect = [
+            json.dumps({"rules": [{"ruleTag": "health-1-1", "tag": "vpn-1-1"}], "edit_link": "secret"}),
+            "health-1-1.sock\nsecret",
+        ]
+
+        def time_out(callback, seconds, label):
+            self.assertEqual((seconds, label), (35, "standby probe after first primary failure"))
+            self.assertIsNone(callback())
+            self.assertIsNone(callback())
+            raise RuntimeError("FAIL: timeout")
+
+        ctx.wait_for.side_effect = time_out
+        with redirect_stdout(io.StringIO()) as output, self.assertRaisesRegex(RuntimeError, "FAIL: timeout"):
+            early_standby(ctx, before, 200)
+        self.assertNotIn("secret", output.getvalue())
+        diagnostic = json.loads(output.getvalue().split(" ", 1)[1])
+        self.assertEqual(diagnostic["observations"][1]["status"]["profile_health"]["backup"], "checking")
+        self.assertEqual(diagnostic["observations"][2]["status"]["profile_probe_kinds"]["backup"], "standby")
+        self.assertEqual(diagnostic["xray"], {"rules": {"health-1-1": "vpn-1-1"}, "health_sockets": ["health-1-1.sock"]})
+
     def test_prepared_failover_requires_first_failure_snapshot_and_cache_evidence(self):
         ctx = Mock(vpn_chain=self.chain)
         ctx.wait_for.side_effect = lambda callback, *_: callback()
@@ -106,17 +136,32 @@ class VPNChainTest(unittest.TestCase):
         ctx.xl.return_value["profile_probe_kinds"]["backup"] = "manual"
         self.assertIsNone(early_standby(ctx, before, 200))
         threshold = "2026-12-10T10:00:30Z"
-        after = {"failover_events": [{"time": threshold, "chain": "hil", "profile": "primary",
-                                      "reason": "profile_failed"}]}
+        after = {**ctx.xl.return_value,
+                 "failover_events": [{"time": threshold, "chain": "hil", "profile": "primary",
+                                     "reason": "profile_failed"}], "edit_link": "secret"}
         failover = {"chain": "hil", "time": threshold}
-        with self.assertRaisesRegex(RuntimeError, "did not report consuming"):
+        with redirect_stdout(io.StringIO()) as output, self.assertRaisesRegex(RuntimeError, "did not report consuming"):
             verify_prepared_failover(before, after, failover, "primary", early)
+        self.assertNotIn("secret", output.getvalue())
+        diagnostic = json.loads(output.getvalue().split(" ", 1)[1])
+        self.assertEqual(diagnostic["matched_profile_failed"], after["failover_events"][0])
+        self.assertEqual(diagnostic["failover_event"], failover)
+        self.assertEqual(diagnostic["early_standby_at"], early)
+        self.assertEqual(diagnostic["profile_checked"]["backup"], early)
         failover["prepared_at"] = early
-        with self.assertRaisesRegex(RuntimeError, "unexpected standby result"):
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "unexpected standby result"):
             verify_prepared_failover(before, after, failover, "primary", early)
         failover["prepared_at"] = "2026-12-10T10:00:17Z"
         with redirect_stdout(io.StringIO()):
             verify_prepared_failover(before, after, failover, "primary", early)
+        failover.update(time="2026-12-10T10:00:35Z", prepared_at="2026-12-10T10:00:34Z")
+        with redirect_stdout(io.StringIO()):
+            verify_prepared_failover(before, after, failover, "primary", early)
+        for applied, prepared in (("34", "35"), ("37", "36")):
+            with self.subTest(applied=applied, prepared=prepared):
+                failover.update(time=f"2026-12-10T10:00:{applied}Z", prepared_at=f"2026-12-10T10:00:{prepared}Z")
+                with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "unexpected standby result"):
+                    verify_prepared_failover(before, after, failover, "primary", early)
 
     def test_restart_does_not_let_runner_remove_fault_before_readback(self):
         fixture = FirewallFixture()
@@ -193,7 +238,8 @@ class RunnerTest(unittest.TestCase):
                 import hil.tests.baseline as legacy
                 only_these = {legacy.NAME, vpn_chain_failover.NAME, vpn_chain_restart_cleanup.NAME}
                 other = [p.stem for p in (Path(self.runner.__file__).parent / "hil/tests").glob("*.py")
-                         if not p.name.startswith("_") and p.stem not in only_these]
+                         if not p.name.startswith("_") and p.stem not in only_these | {"vpn_switching"}]
+                other += [scenario.NAME for scenario in vpn_switching.SCENARIOS]
                 self.assertEqual(self.main("full", "--disruptive", "--exclude", ",".join(other)), 0)
             baseline.assert_called_once()
             self.assertIn("SKIP vpn_chain_failover (vpn_chain config required)", self.out.getvalue())
@@ -316,6 +362,7 @@ class SessionTest(unittest.TestCase):
             raise subprocess.TimeoutExpired(command, 1)
         return {
             "active_chain": self.active_chain, "active_profile": self.active_profile,
+            "stored_profile": self.active_profile or "primary", "switching": False,
             "running_chain": self.running_chain, "running_profile": self.running_profile,
             "profiles": list(self.profiles), "chains": self.chains.copy(), "desired_running": self.desired,
             "profile_servers": {name: endpoint[0] for name, endpoint in self.profiles.items()},
@@ -370,6 +417,23 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(self.firewall.rules, [FOREIGN])
         self.assertEqual(self.running_chain, "original")
         self.assertEqual(self.events[len(events):], ["select", "restart", "configure", "delete-chain", "delete", "delete"])
+        self.assertFalse(session.path.exists())
+
+    def test_switching_rollback_removes_all_journaled_objects(self):
+        self.xl("stop")
+        status = self.xl("status")
+        session = VPNSession.begin(self.ctx, self.source, status, switching=True)
+        session.prepare(self.source)
+        _primary, _backup, blocked = session.endpoints
+        session.firewall.block(blocked)
+        self.xl("select", json.dumps({"name": blocked.profile, "chain": False}))
+        saved = read_rollback(session.path)
+        with redirect_stdout(io.StringIO()):
+            VPNSession(self.ctx, session.path, saved).close()
+        self.assertEqual(set(self.profiles), {"primary", "backup"})
+        self.assertEqual(set(self.chains), {"original"})
+        self.assertEqual((self.active_chain, self.active_profile), ("original", ""))
+        self.assertEqual(self.firewall.rules, [FOREIGN])
         self.assertFalse(session.path.exists())
 
     def test_restores_original_single_profile_and_stopped_gateway(self):

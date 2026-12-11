@@ -36,6 +36,7 @@ type status struct {
 	State               string                   `json:"state"`
 	GatewayVersion      string                   `json:"gateway_version"`
 	XrayVersion         string                   `json:"xray_version"`
+	StoredProfile       string                   `json:"stored_profile"`
 	ActiveProfile       string                   `json:"active_profile"`
 	RunningProfile      string                   `json:"running_profile"`
 	ProfileHealth       map[string]string        `json:"profile_health"`
@@ -49,6 +50,10 @@ type status struct {
 	ActiveChain         string                   `json:"active_chain"`
 	RunningChain        string                   `json:"running_chain"`
 	Chains              map[string][]string      `json:"chains"`
+	Switching           bool                     `json:"switching"`
+	SwitchError         string                   `json:"switch_error,omitempty"`
+	SwitchTiming        *vpnSwitchTiming         `json:"switch_timing,omitempty"`
+	SwitchCleanup       bool                     `json:"switch_cleanup_pending"`
 	SelectionPending    bool                     `json:"selection_pending"`
 	FailoverEvents      []failoverEvent          `json:"failover_events"`
 	PID                 int                      `json:"xray_pid"`
@@ -87,6 +92,12 @@ type controller struct {
 	guardPending            bool
 	suspended               bool
 	restartPending          bool
+	handlers                vpnHandlers
+	switching               *vpnSwitch
+	switchTiming            *vpnSwitchTiming
+	switchError             string
+	retired                 vpnHandlers
+	pendingSelection        *vpnSelection
 	hilCleanupFailed        bool
 	retryAt, startedAt      time.Time
 	backoff                 time.Duration
@@ -128,7 +139,7 @@ func (c *controller) profiles() (Profiles, error) {
 		}
 		return p, errors.New("cannot read private profiles.json")
 	}
-	if p.Schema != schema || p.Entries == nil || len(p.Entries) > 32 ||
+	if p.Schema != schema || p.Entries == nil || len(p.Entries) > maxProfiles ||
 		(len(p.Entries) > 0 && !namePattern.MatchString(p.Active)) {
 		return p, errors.New("invalid VPN profile store or schema")
 	}
@@ -184,20 +195,20 @@ func (c *controller) config(port int) (string, []byte, error) {
 	var name string
 	var cfg []byte
 	if c.chain != nil {
-		cfg = renderChainXray(c.chain.profiles, port, c.run)
+		cfg = renderVPN(c.chain.profiles, port, c.run, -1)
 	} else {
 		profiles, err := c.profiles()
 		if err != nil {
 			return "", nil, err
 		}
 		if profiles.ActiveChain != "" {
-			cfg = renderChainXray(newChainRun(profiles).profiles, port, c.run)
+			cfg = renderVPN(newChainRun(profiles).profiles, port, c.run, -1)
 		} else {
 			name = profiles.Active
 			if name == "" {
 				return "", nil, errors.New("import and select a VPN profile")
 			}
-			cfg = renderSingleStatsXray(profiles.Entries[name], port, c.run)
+			cfg = renderVPN([]Profile{profiles.Entries[name]}, port, c.run, 0)
 		}
 	}
 	if err := private(c.xray, 0700); err != nil {
@@ -344,14 +355,12 @@ func (c *controller) start() error {
 		return errors.Join(err, c.quiesceCapture(&p))
 	}
 	if c.pid() == 0 {
-		// Both standalone and chain configurations expose the stats API socket.
-		sockets := []string{filepath.Join(c.run, routeSocket)}
+		c.handlers = vpnHandlers{count: 1}
 		if chain != nil {
-			for i := range chain.profiles {
-				sockets = append(sockets, probeSocket(c.run, i))
-			}
+			c.handlers.count = len(chain.profiles)
 		}
-		c.child, err = c.startXray(cfg, sockets)
+		c.retired = vpnHandlers{}
+		c.child, err = c.startXray(cfg)
 		if err != nil {
 			return err
 		}
@@ -427,6 +436,7 @@ func (c *controller) crashXray() error {
 }
 
 func (c *controller) stop(clean bool) error {
+	c.cancelSwitch()
 	p, err := c.network()
 	if err != nil {
 		return errors.Join(err, c.child.stop(3*time.Second))
@@ -438,12 +448,14 @@ func (c *controller) stop(clean bool) error {
 		return err
 	}
 	c.child, c.runningProfile, c.failure = nil, "", ""
+	c.retired = vpnHandlers{}
+	socketErr := c.clearXraySockets()
 	if p == nil {
 		c.lowLatencyError = errorText(c.disableLowLatency())
 		if clean {
 			c.guardPending = false
 		}
-		return nil
+		return socketErr
 	}
 	f := p.firewall()
 	if err := p.setRoutes(false); err != nil {
@@ -465,7 +477,7 @@ func (c *controller) stop(clean bool) error {
 		}
 		c.guardPending = false
 	}
-	return nil
+	return socketErr
 }
 
 func (c *controller) report() status {
@@ -473,6 +485,12 @@ func (c *controller) report() status {
 	s.HILProfileOps = true
 	s.APIVersion, s.Controller, s.APIListening = apiVersion, "running", c.apiListening
 	s.Desired, s.WaitingNetwork = c.desired, c.waitingNetwork
+	s.Switching, s.SwitchError = c.switching != nil, c.switchError
+	if c.switchTiming != nil {
+		timing := *c.switchTiming
+		s.SwitchTiming = &timing
+	}
+	s.SwitchCleanup = c.retired.count > 0
 	s.Recovering, s.LastError = !c.retryAt.IsZero(), c.failure
 	if s.LastError == "" {
 		s.LastError = c.intentError
@@ -514,6 +532,10 @@ func (c *controller) report() status {
 		s.State, s.Message = "error", err.Error()
 	}
 	if profiles, err := c.profiles(); err == nil {
+		s.StoredProfile = profiles.Active
+		if c.pendingSelection != nil {
+			c.pendingSelection.set(&profiles)
+		}
 		s.ActiveChain = profiles.ActiveChain
 		if s.ActiveChain == "" {
 			s.ActiveProfile = profiles.Active
@@ -521,14 +543,15 @@ func (c *controller) report() status {
 		if profiles.Chains != nil {
 			s.Chains = profiles.Chains
 		}
+		s.SelectionPending = c.pendingSelection != nil
 		if c.chain != nil {
-			s.SelectionPending = c.chain.name != s.ActiveChain ||
+			s.SelectionPending = s.SelectionPending || c.chain.name != s.ActiveChain ||
 				!slices.Equal(c.chain.names, profiles.Chains[s.ActiveChain])
 			for i, name := range c.chain.names {
 				s.SelectionPending = s.SelectionPending || !reflect.DeepEqual(c.chain.profiles[i], profiles.Entries[name])
 			}
 		} else if c.pid() != 0 {
-			s.SelectionPending = s.ActiveChain != "" || c.runningProfile != s.ActiveProfile
+			s.SelectionPending = s.SelectionPending || s.ActiveChain != "" || c.runningProfile != s.ActiveProfile
 		}
 		s.ProfileServers = make(map[string]string)
 		s.ProfilePorts = make(map[string]int)
@@ -611,6 +634,9 @@ func (c *controller) report() status {
 	if c.chain != nil && s.State != "running" {
 		s.RunningProfile = ""
 	}
+	if s.Message == "" && s.SwitchError != "" {
+		s.Message = s.SwitchError
+	}
 	if mode, err := wifiMode(); err != nil {
 		s.LowLatency = "unknown"
 	} else if mode == "4" {
@@ -669,6 +695,7 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 		Name         string `json:"name"`
 		Link         string `json:"link,omitempty"`
 		Chain        bool   `json:"chain,omitempty"`
+		Apply        bool   `json:"apply,omitempty"`
 		OriginalName string `json:"original_name,omitempty"`
 		Restart      bool   `json:"restart,omitempty"`
 	}
@@ -752,19 +779,12 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 					}
 				}
 			}
-			if err := c.saveProfiles(profiles); err != nil {
-				return err
-			}
-			if loaded {
-				c.restartPending = true
-				return c.attemptStart(time.Now())
-			}
-			return nil
+			return c.applyProfiles(profiles)
 		}
 		if req.Chain {
 			return errors.New("import requires a VPN profile")
 		}
-		if _, ok := profiles.Entries[req.Name]; !ok && len(profiles.Entries) >= 32 {
+		if _, ok := profiles.Entries[req.Name]; !ok && len(profiles.Entries) >= maxProfiles {
 			return errors.New("profile store is full")
 		}
 		p, err := importVLESS(req.Link)
@@ -776,20 +796,32 @@ func (c *controller) updateProfiles(action string, data []byte) error {
 		}
 		p.OriginalLink = req.Link
 		profiles.Entries[req.Name] = p
-		if profiles.ActiveChain == "" {
+		if profiles.ActiveChain == "" && (!c.desired || profiles.Active == "") {
 			profiles.Active = req.Name
 		}
-	} else if req.Chain {
-		if _, ok := profiles.Chains[req.Name]; !ok {
-			return errors.New("VPN chain does not exist")
-		}
-		profiles.ActiveChain = req.Name
-	} else if _, ok := profiles.Entries[req.Name]; !ok {
-		return errors.New("VPN profile does not exist")
-	} else {
-		profiles.Active, profiles.ActiveChain = req.Name, ""
+		return c.applyProfiles(profiles)
 	}
-	return c.saveProfiles(profiles)
+	selection := vpnSelection{req.Name, req.Chain}
+	if err := selection.validate(profiles); err != nil {
+		return err
+	}
+	if !req.Apply {
+		c.switchError, c.switchTiming = "", nil
+		c.pendingSelection = nil
+		if c.desired && c.pid() != 0 {
+			// Existing CLI/API clients use Select followed by Restart.
+			if selection != selectionOf(profiles) {
+				c.pendingSelection = &selection
+			}
+			return nil
+		}
+		selection.set(&profiles)
+		return c.saveProfiles(profiles)
+	}
+	selection.set(&profiles)
+	c.pendingSelection = nil
+	c.switchError, c.switchTiming = "", nil
+	return c.applyProfiles(profiles)
 }
 
 func (c *controller) checkProfile(profile Profile) error {

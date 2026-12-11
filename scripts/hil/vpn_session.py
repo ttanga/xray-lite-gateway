@@ -32,13 +32,19 @@ def read_rollback(path):
     require(re.fullmatch(r"hil-[0-9a-f]{24}", name), "invalid rollback test chain name")
     endpoints = [Endpoint.from_config(entry) for entry in data["endpoints"]]
     profiles = [name + "-primary", name + "-backup"]
+    chains = {name}
+    if data.get("switching"):
+        profiles.append(name + "-blocked")
+        chains.update((name + "-reverse", name + "-fallback"))
+        require(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", data["stored_profile"])
+                and data["stored_profile"] not in profiles, "invalid rollback stored profile")
     require([entry.profile for entry in endpoints] == profiles, "invalid rollback test profiles")
     original = Selection(**data["selection"])
     require(type(original.chain) is bool and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", original.name)
-            and original.name not in [name, *profiles], "invalid original Gateway selection")
+            and original.name not in chains.union(profiles), "invalid original Gateway selection")
     for key in ("desired", "autostart"):
         require(type(data[key]) is bool, f"invalid rollback field {key}")
-    require(set(data["created"]) <= {name, *profiles} and set(data["firewall"]) <= set(profiles),
+    require(set(data["created"]) <= chains.union(profiles) and set(data["firewall"]) <= set(profiles),
             "invalid rollback ownership records")
     return data
 
@@ -54,11 +60,22 @@ class VPNSession:
         self.prepared = False
 
     @classmethod
-    def begin(cls, ctx, source, status):
+    def begin(cls, ctx, source, status, *, switching=False):
         path = rollback_path(ctx.a.config)
         temporary = source.temporary("hil-" + secrets.token_hex(12))
-        endpoints = (temporary.primary, temporary.backup)
-        require(temporary.name not in status["chains"] and all(ep.profile not in status["profiles"] for ep in endpoints),
+        endpoints = [temporary.primary, temporary.backup]
+        chains = {temporary.name}
+        if switching:
+            require("switching" in status and status.get("stored_profile"),
+                    "INVALID: Controller lacks VPN switching support")
+            require(len(status["profiles"]) <= 29 and len(status["chains"]) <= 29,
+                    "INVALID: VPN switching needs room for three profiles and three chains")
+            backup = temporary.backup
+            port = next(p for p in (1, 2, 3) if (backup.ip, p) not in
+                        {(ep.ip, ep.port) for ep in endpoints})
+            endpoints.append(Endpoint(temporary.name + "-blocked", backup.ip, port, backup.egress))
+            chains.update((temporary.name + "-reverse", temporary.name + "-fallback"))
+        require(not chains.intersection(status["chains"]) and all(ep.profile not in status["profiles"] for ep in endpoints),
                 "INVALID: generated VPN chain or profile name already exists")
         selection = Selection.from_status(status)
         require(selection.name, "INVALID: no original Gateway selection to restore")
@@ -67,6 +84,8 @@ class VPNSession:
             "desired": status["desired_running"], "autostart": status["settings"]["autostart"],
             "chain": temporary.name, "endpoints": [asdict(ep) for ep in endpoints], "created": [], "firewall": [],
         }
+        if switching:
+            data.update(switching=True, stored_profile=status["stored_profile"])
         session = cls(ctx, path, data)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -111,16 +130,24 @@ class VPNSession:
         source.verify_route(ctx, status)
         require(Selection.from_status(status) == self.selection, "INVALID: Gateway selection changed before HIL")
         self.firewall.verify_absent()
-        for old, clone in zip((source.primary, source.backup), self.endpoints):
+        sources = [source.primary, source.backup]
+        if self.data.get("switching"):
+            sources.append(source.backup)
+        for old, clone in zip(sources, self.endpoints):
             self.record("created", clone.profile)
             self.command("clone-profile", name=clone.profile, source=old.profile, server=clone.ip, port=clone.port)
         name = self.data["chain"]
-        self.record("created", name)
-        self.command("chains", name=name, profiles=[ep.profile for ep in self.endpoints], create_only=True)
+        for chain, members in self.chains().items():
+            self.record("created", chain)
+            self.command("chains", name=chain, profiles=members, create_only=True)
+        if self.data.get("switching"):
+            self.prepared = True
+            return
         selected = self.command("select", name=name, chain=True)
         ctx.vpn_chain.verify_selection(selected, running=False)
-        ctx.xl("restart")
-        status = ctx.ready(old=status["xray_pid"], verify_low_latency=True)
+        status = ctx.xl("restart")
+        status = ctx.wait_switch(status)
+        status = ctx.ready(verify_low_latency=True)
         ctx.vpn_chain.verify_selection(status)
         ctx.vpn_chain.verify_route(ctx, status)
         self.prepared = True
@@ -134,8 +161,18 @@ class VPNSession:
                 self.firewall.verify_absent()
             ctx.wait_android()
             status = ctx.xl("status")
-            if Selection.from_status(status) != self.selection:
-                status = self.command("select", **asdict(self.selection))
+            if self.data.get("switching"):
+                if status["desired_running"] or status["xray_pid"]:
+                    status = ctx.xl("stop")
+                stored = self.data["stored_profile"]
+                status = self.command("select", name=stored, chain=False)
+                if self.selection.chain:
+                    status = self.command("select", **asdict(self.selection))
+                require(status["stored_profile"] == stored, "RESTORE: stored profile readback mismatch")
+            else:
+                status = ctx.wait_switch(status, allow_failure=True)
+                if Selection.from_status(status) != self.selection:
+                    status = self.command("select", **asdict(self.selection))
             require(Selection.from_status(status) == self.selection, "RESTORE: Gateway selection readback mismatch")
             ctx.original_intent = self.data["desired"], self.data["autostart"]
             ctx.restore_intent(wait=False, apply_selection=True)
@@ -149,13 +186,22 @@ class VPNSession:
         except (Exception, KeyboardInterrupt) as e:
             raise RuntimeError(f"{e}\nVPN chain rollback pending: {self.path}") from e
 
-    def remove_objects(self, status):
+    def chains(self):
         name = self.data["chain"]
+        profiles = [ep.profile for ep in self.endpoints]
+        chains = {name: profiles[:2]}
+        if self.data.get("switching"):
+            chains[name + "-reverse"] = profiles[1::-1]
+            chains[name + "-fallback"] = [profiles[2], profiles[1]]
+        return chains
+
+    def remove_objects(self, status):
         created = set(self.data["created"])
-        if name in created and name in status["chains"]:
-            require(status["chains"][name] == [ep.profile for ep in self.endpoints],
-                    "RESTORE: temporary VPN chain has unexpected members")
-            status = self.command("delete-chain", name=name)
+        for name, members in self.chains().items():
+            if name in created and name in status["chains"]:
+                require(status["chains"][name] == members,
+                        "RESTORE: temporary VPN chain has unexpected members")
+                status = self.command("delete-chain", name=name)
         for endpoint in self.endpoints:
             if endpoint.profile in created and endpoint.profile in status["profiles"]:
                 require(status["profile_servers"].get(endpoint.profile) == endpoint.ip

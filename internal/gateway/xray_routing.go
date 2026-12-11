@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"time"
 )
 
@@ -15,19 +16,29 @@ const (
 	unknownRoute  = -2
 )
 
-func probeTag(index int) string {
-	return fmt.Sprintf("health-%d", index)
+const maxProfiles = 32
+
+// Two sets of tags bound the number of Xray stats counters, which survive
+// handler removal. Only one set is ever routed to LAN.
+type vpnHandlers struct {
+	bank, count int
 }
 
-func probeSocket(run string, index int) string {
-	return filepath.Join(run, probeTag(index)+".sock")
+func (h vpnHandlers) probeTag(index int) string {
+	return fmt.Sprintf("health-%d-%d", h.bank, index)
 }
 
-func outboundTag(index int) string {
+func (h vpnHandlers) socket(run string, index int) string {
+	return filepath.Join(run, h.probeTag(index)+".sock")
+}
+
+func (h vpnHandlers) prefix() string { return "vpn-" + strconv.Itoa(h.bank) + "-" }
+
+func (h vpnHandlers) outbound(index int) string {
 	if index < 0 {
 		return blockOutbound
 	}
-	return fmt.Sprintf("vpn-%d", index)
+	return h.prefix() + strconv.Itoa(index)
 }
 
 type xrayRule struct {
@@ -37,29 +48,39 @@ type xrayRule struct {
 	OutboundTag string   `json:"outboundTag"`
 }
 
-func chainRules(count, active int) []xrayRule {
-	rules := make([]xrayRule, 0, count+1)
-	for i := range count {
-		tag := probeTag(i)
-		rules = append(rules, xrayRule{"field", []string{tag}, tag, outboundTag(i)})
+func (h vpnHandlers) probeRules() []xrayRule {
+	rules := make([]xrayRule, 0, h.count)
+	for i := range h.count {
+		tag := h.probeTag(i)
+		rules = append(rules, xrayRule{"field", []string{tag}, tag, h.outbound(i)})
 	}
-	return append(rules, xrayRule{"field", []string{"lan"}, "lan", outboundTag(active)})
+	return rules
 }
 
-func renderChainXray(profiles []Profile, port int, run string) []byte {
-	// The default handler also blocks any traffic that misses an explicit rule.
-	outbounds := []xrayObject{{"tag": blockOutbound, "protocol": "blackhole"}}
-	inbounds := []xrayObject{lanInbound(port)}
+func (h vpnHandlers) rules(active int) []xrayRule {
+	return append(h.probeRules(), xrayRule{"field", []string{"lan"}, "lan", h.outbound(active)})
+}
+
+func (h vpnHandlers) configs(run string, profiles []Profile) (inbounds, outbounds []xrayObject) {
 	for i, profile := range profiles {
-		outbounds = append(outbounds, vlessOutbound(profile, outboundTag(i)))
-		inbounds = append(inbounds, xrayObject{"tag": probeTag(i), "listen": probeSocket(run, i) + ",0600",
+		outbounds = append(outbounds, vlessOutbound(profile, h.outbound(i)))
+		inbounds = append(inbounds, xrayObject{"tag": h.probeTag(i), "listen": h.socket(run, i) + ",0600",
 			"protocol": "http", "settings": xrayObject{}})
 	}
+	return
+}
+
+func renderVPN(profiles []Profile, port int, run string, active int) []byte {
+	h := vpnHandlers{count: len(profiles)}
+	probes, vpns := h.configs(run, profiles)
+	// Unmatched traffic (including traffic to a removed handler) fails closed.
+	inbounds := append([]xrayObject{lanInbound(port)}, probes...)
+	outbounds := append([]xrayObject{{"tag": blockOutbound, "protocol": "blackhole"}}, vpns...)
 	config := xrayConfig(inbounds, outbounds)
 	config["api"] = xrayObject{"tag": "control", "listen": filepath.Join(run, routeSocket) + ",0600",
-		"services": []string{"RoutingService", "StatsService"}}
+		"services": []string{"HandlerService", "RoutingService", "StatsService"}}
 	enableTrafficStats(config)
-	config["routing"] = xrayObject{"rules": chainRules(len(profiles), -1)}
+	config["routing"] = xrayObject{"rules": h.rules(active)}
 	data, _ := json.Marshal(config)
 	return data
 }
@@ -70,18 +91,28 @@ func xrayAPIOutput(ctx context.Context, binary string, data []byte, args ...stri
 
 var runXrayAPI = xrayAPIOutput
 
-func (c *controller) applyChainRoute() error {
-	chain := c.chain
-	rules := chainRules(len(chain.profiles), chain.active)
+type xrayControl struct{ binary, run string }
+
+func (x xrayControl) call(ctx context.Context, data []byte, command string, args ...string) ([]byte, error) {
+	server := "unix://" + filepath.Join(x.run, routeSocket)
+	return runXrayAPI(ctx, x.binary, data, append([]string{command, "-s", server, "-t", "2"}, args...)...)
+}
+
+func (x xrayControl) addRules(ctx context.Context, rules []xrayRule, appendRules bool) error {
 	config, _ := json.Marshal(xrayObject{"routing": xrayObject{"rules": rules}})
+	if _, err := x.call(ctx, config, "adrules", "-append="+strconv.FormatBool(appendRules), "stdin:"); err != nil {
+		return errors.New("cannot apply Xray routing rules")
+	}
+	return nil
+}
+
+func (x xrayControl) applyRoute(rules []xrayRule) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	server := "unix://" + filepath.Join(c.run, routeSocket)
-	// adrules replaces the complete routing table atomically by default.
-	if _, err := runXrayAPI(ctx, c.xray, config, "adrules", "-s", server, "-t", "2", "stdin:"); err != nil {
-		return errors.New("cannot apply Xray LAN route")
+	if err := x.addRules(ctx, rules, false); err != nil {
+		return err
 	}
-	output, err := runXrayAPI(ctx, c.xray, nil, "lsrules", "-s", server, "-t", "2", "-json")
+	output, err := x.call(ctx, nil, "lsrules", "-json")
 	var result struct {
 		Rules []struct {
 			RuleTag string `json:"ruleTag"`
@@ -94,6 +125,62 @@ func (c *controller) applyChainRoute() error {
 	for i, rule := range result.Rules {
 		if rule.RuleTag != rules[i].RuleTag || rule.Tag != rules[i].OutboundTag {
 			return errors.New("unexpected Xray routing rules after update")
+		}
+	}
+	return nil
+}
+
+func (c *controller) applyChainRoute() error {
+	return (xrayControl{c.xray, c.run}).applyRoute(c.handlers.rules(c.chain.active))
+}
+
+func (x xrayControl) removeVPN(h vpnHandlers) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	probes, outbounds := make(map[string]bool), make(map[string]bool)
+	var ruleTags []string
+	for i := range h.count {
+		tag := h.probeTag(i)
+		ruleTags = append(ruleTags, tag)
+		probes[tag], outbounds[h.outbound(i)] = true, true
+	}
+	if _, err := x.call(ctx, nil, "rmrules", ruleTags...); err != nil {
+		return errors.New("cannot remove unused Xray probe rules")
+	}
+	if err := x.removeHandlers(ctx, "lsi", "rmi", "inbounds", probes, "-isOnlyTags=true"); err != nil {
+		return err
+	}
+	if err := x.removeHandlers(ctx, "lso", "rmo", "outbounds", outbounds); err != nil {
+		return err
+	}
+	for i := range h.count {
+		if err := clearXraySocket(h.socket(x.run, i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A failed Add RPC may have installed only part of the set. List the tags
+// before deleting so cleanup is safe to retry after a partial failure.
+func (x xrayControl) removeHandlers(ctx context.Context, list, remove, key string, owned map[string]bool, flags ...string) error {
+	output, err := x.call(ctx, nil, list, flags...)
+	type handler struct {
+		Tag string `json:"tag"`
+	}
+	var response map[string][]handler
+	if err != nil || json.Unmarshal(output, &response) != nil {
+		return errors.New("cannot list Xray " + key)
+	}
+	var tags []string
+	for _, h := range response[key] {
+		if owned[h.Tag] {
+			tags = append(tags, h.Tag)
+		}
+	}
+	if len(tags) > 0 {
+		if _, err := x.call(ctx, nil, remove, tags...); err != nil {
+			return errors.New("cannot remove unused Xray " + key)
 		}
 	}
 	return nil

@@ -94,7 +94,7 @@ class Context:
         if chain:
             chain.preflight(ctx, s)
         require(sp.run(["sudo", "-v"]).returncode == 0, "INVALID: sudo")
-        if chain:
+        if chain and getattr(ctx.a, "legacy_vpn_chain", True):
             from hil.vpn_session import VPNSession
             with defer_interrupts():
                 ctx.vpn_session = VPNSession.begin(ctx, chain, s)
@@ -104,6 +104,33 @@ class Context:
 
     def prepare_vpn_chain(ctx):
         ctx.vpn_session.prepare(ctx.a.vpn_chain)
+
+    @contextmanager
+    def vpn_switch_session(ctx):
+        from hil.vpn_session import VPNSession
+        source = ctx.a.vpn_chain
+        with defer_interrupts():
+            if ctx.vpn_session:
+                ctx.vpn_session.close()
+                ctx.vpn_session = ctx.vpn_fault = None
+            status = ctx.xl("status")
+            # Discover disabled Autostart before the first scenario if there
+            # was no legacy session. Preserve the intent from before Discover.
+            if ctx.original_intent is not None:
+                desired, autostart = ctx.original_intent
+                status = {**status, "desired_running": desired,
+                          "settings": {**status["settings"], "autostart": autostart}}
+            source.preflight(ctx, status)
+            session = VPNSession.begin(ctx, source, status, switching=True)
+            ctx.vpn_session, ctx.vpn_fault = session, session.firewall
+        try:
+            ctx.configure_autostart(False)
+            session.prepare(source)
+            yield session
+        finally:
+            with defer_interrupts():
+                session.close()
+                ctx.vpn_session = ctx.vpn_fault = None
 
     def prepare_test_route(ctx):
         if not ctx.hop:
@@ -148,7 +175,7 @@ class Context:
             s = ctx.xl("status")
             if desired:
                 if apply_selection and s.get("selection_pending"):
-                    ctx.xl("restart")
+                    ctx.wait_switch(ctx.xl("restart"))
                     ctx.ready()
                 elif not s["desired_running"] or s["state"] != "running":
                     ctx.xl("start")
@@ -382,6 +409,16 @@ class Context:
                 return s
             time.sleep(2)
         raise RuntimeError("FAIL: recovery timeout")
+
+    def wait_switch(ctx, status, *, allow_failure=False):
+        if status.get("switching"):
+            def finished():
+                current = ctx.xl("status")
+                return current if not current["switching"] else None
+            status = ctx.wait_for(finished, 30, "VPN switch")
+        if not allow_failure:
+            require(not status.get("switch_error"), status.get("switch_error"))
+        return status
 
     def wait_for(ctx, fn, seconds, label):
         end = time.monotonic() + seconds

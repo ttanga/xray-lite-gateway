@@ -43,6 +43,8 @@ func (c *controller) setDesired(desired bool) error {
 	if !desired {
 		c.desired = false
 		c.restartPending = false
+		c.pendingSelection = nil
+		c.switchError = ""
 		c.clearRetry()
 	}
 	if err := writePrivate(filepath.Join(c.home, "intent.json"), desired); err != nil {
@@ -144,6 +146,9 @@ func canMovePlan(old, next plan) error {
 }
 
 func (c *controller) attemptStart(now time.Time) error {
+	if c.pid() == 0 {
+		c.cancelSwitch()
+	}
 	var err error
 	if c.restartPending {
 		c.resetChain()
@@ -255,6 +260,9 @@ func (c *controller) maintain(now time.Time, sample bool, previous status) bool 
 	if err == nil && saved != nil && reflect.DeepEqual(current, *saved) &&
 		previous.PID != 0 && previous.GuardIPv4 && previous.GuardIPv6 && previous.Capture == wantCapture &&
 		previous.ListenerGuard && previous.PolicyRouting && previous.Listeners && current.verifyRoute() == nil {
+		// A live selection applied by Restart keeps the existing guards and
+		// bypasses attemptStart, which normally clears this flag.
+		c.guardPending = false
 		return false
 	}
 	_ = c.attemptStart(now)

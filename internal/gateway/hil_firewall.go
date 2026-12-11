@@ -83,6 +83,20 @@ func (c *controller) startExplicit(restart bool) error {
 		return err
 	}
 	c.hilCleanupFailed = false
+	c.switchError, c.switchTiming = "", nil
+	if c.pendingSelection != nil {
+		p, err := c.profiles()
+		if err != nil {
+			return err
+		}
+		selection := *c.pendingSelection
+		c.pendingSelection = nil
+		if err := selection.validate(p); err != nil {
+			return err
+		}
+		selection.set(&p)
+		return c.applyProfiles(p)
+	}
 	if restart {
 		c.restartPending = true
 	}
