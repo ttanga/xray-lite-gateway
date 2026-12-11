@@ -267,6 +267,7 @@ type healthCheck struct {
 	cancel     context.CancelFunc
 	result     chan bool
 	latencyMS  int64
+	finishedAt time.Time
 }
 
 func (c *controller) cancelAux(preparationOnly bool) {
@@ -431,7 +432,8 @@ func (c *controller) startAux(index int, manual bool) {
 		defer cancel()
 		started := time.Now()
 		healthy := probeHTTPS(ctx, socket, healthURL, healthRoots())
-		check.latencyMS = max(1, time.Since(started).Milliseconds())
+		check.finishedAt = time.Now()
+		check.latencyMS = max(1, check.finishedAt.Sub(started).Milliseconds())
 		check.result <- healthy
 	}()
 }
@@ -450,7 +452,9 @@ func (c *controller) collectAux(now time.Time) bool {
 			if check.manual {
 				kind = "manual"
 			}
-			c.recordHealth(now, i, kind, healthy)
+			// A monitor tick can have been queued before the active failure
+			// that launched this check. Report the probe's actual completion.
+			c.recordHealth(check.finishedAt, i, kind, healthy)
 			if healthy {
 				c.chain.latencyMS[i] = check.latencyMS
 			} else {
@@ -461,6 +465,9 @@ func (c *controller) collectAux(now time.Time) bool {
 			if !check.manual && c.chain.failures > 0 && i > c.chain.active {
 				if healthy {
 					c.chain.prepared[i] = now
+					if now.Before(check.finishedAt) {
+						c.chain.prepared[i] = check.finishedAt
+					}
 				} else {
 					c.chain.prepared[i] = time.Time{}
 				}

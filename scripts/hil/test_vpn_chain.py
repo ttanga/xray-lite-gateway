@@ -91,6 +91,36 @@ class VPNChainTest(unittest.TestCase):
             self.chain.preflight(ctx, status)
         ctx.root.assert_not_called()
 
+    def test_early_standby_timeout_reports_checks_and_routes_without_credentials(self):
+        ctx = Mock(vpn_chain=self.chain, base="/test/bin/")
+        before = {"state": "running", "running_profile": "primary", "xray_pid": 200,
+                  "active_probe_failures": 0, "failover_events": [], "edit_link": "secret"}
+        checking = {**before, "active_probe_failures": 1,
+                    "profile_health": {"primary": "unavailable", "backup": "checking"}}
+        unavailable = {**checking, "profile_health": {"primary": "unavailable", "backup": "unavailable"},
+                       "profile_probe_kinds": {"primary": "active", "backup": "standby"},
+                       "profile_checked": {"primary": "2026-12-10T10:00:00Z", "backup": "2026-12-10T10:00:05Z"}}
+        ctx.xl.side_effect = [checking, unavailable]
+        ctx.root.side_effect = [
+            json.dumps({"rules": [{"ruleTag": "health-1-1", "tag": "vpn-1-1"}], "edit_link": "secret"}),
+            "health-1-1.sock\nsecret",
+        ]
+
+        def time_out(callback, seconds, label):
+            self.assertEqual((seconds, label), (35, "standby probe after first primary failure"))
+            self.assertIsNone(callback())
+            self.assertIsNone(callback())
+            raise RuntimeError("FAIL: timeout")
+
+        ctx.wait_for.side_effect = time_out
+        with redirect_stdout(io.StringIO()) as output, self.assertRaisesRegex(RuntimeError, "FAIL: timeout"):
+            early_standby(ctx, before, 200)
+        self.assertNotIn("secret", output.getvalue())
+        diagnostic = json.loads(output.getvalue().split(" ", 1)[1])
+        self.assertEqual(diagnostic["observations"][1]["status"]["profile_health"]["backup"], "checking")
+        self.assertEqual(diagnostic["observations"][2]["status"]["profile_probe_kinds"]["backup"], "standby")
+        self.assertEqual(diagnostic["xray"], {"rules": {"health-1-1": "vpn-1-1"}, "health_sockets": ["health-1-1.sock"]})
+
     def test_prepared_failover_requires_first_failure_snapshot_and_cache_evidence(self):
         ctx = Mock(vpn_chain=self.chain)
         ctx.wait_for.side_effect = lambda callback, *_: callback()

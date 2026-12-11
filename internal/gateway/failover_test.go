@@ -148,9 +148,10 @@ func TestChainLifecycle(t *testing.T) {
 		check.cancel()
 		result := make(chan bool, 1)
 		result <- true
-		c.auxHealth[1] = &healthCheck{index: 1, child: c.child, cancel: func() {}, result: result}
 		preparedAt = now.Add(time.Second)
-		if !c.collectAux(preparedAt) {
+		c.auxHealth[1] = &healthCheck{index: 1, child: c.child, cancel: func() {}, result: result, finishedAt: preparedAt}
+		// A queued monitor tick may be handled after both probes completed.
+		if !c.collectAux(now.Add(-time.Millisecond)) {
 			t.Fatal("standby result was not collected")
 		}
 		s = c.report()
