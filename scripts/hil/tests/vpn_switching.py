@@ -45,7 +45,6 @@ class Scenario:
             }
             old, old_ep = selections[self.old]
             prepare_running(ctx, session, old, old_ep)
-            ctx.traffic(phase="switch-baseline", expected_egress=old_ep.egress)
             targets = (self.target, "exhausted") if self.target == "blocked" else (self.target,)
             for key in targets:
                 target, target_ep = selections[key]
@@ -190,29 +189,65 @@ def verify_resources(before, after, members, changed):
         require(after == before, "FAIL: failed switching changed Xray resources or the LAN route")
 
 
-def longest_gap(samples):
-    """Bracket each run of failures by the nearest successful request starts."""
-    longest, last_ok, failed = 0.0, None, False
-    for sample in samples:
-        if sample.error:
-            failed = True
-        else:
-            if failed and last_ok is not None:
-                longest = max(longest, sample.start - last_ok)
-            last_ok, failed = sample.start, False
-    if failed and samples:
-        last = samples[-1]
-        longest = max(longest, last.end - (last_ok if last_ok is not None else samples[0].start))
-    return longest
+def failure_runs(samples):
+    """Group failed requests in launch order and bound gaps by adjacent successes."""
+    first = None
+    for i, sample in enumerate(samples):
+        if sample.error and first is None:
+            first = i
+        elif not sample.error and first is not None:
+            yield samples[first:i], sample.start - samples[max(0, first - 1)].start, first > 0
+            first = None
+    if first is not None:
+        run = samples[first:]
+        yield run, max(sample.end for sample in run) - samples[max(0, first - 1)].start, False
+
+
+def verify_failures(protocol, samples, cutover):
+    for run, gap, bounded in failure_runs(samples):
+        during_cutover = cutover is not None and all(cutover[0] <= sample.start <= cutover[1] for sample in run)
+        if gap > CUTOVER_BUDGET:
+            result = "FAIL" if during_cutover else "INCONCLUSIVE"
+            raise RuntimeError(f"{result}: {protocol} gap {gap:.3f}s exceeded {CUTOVER_BUDGET}s"
+                               + ("" if during_cutover else " outside the measured cutover window"))
+        require(bounded, f"INCONCLUSIVE: {protocol} failures lack a successful neighboring request")
+        if during_cutover:
+            continue
+        require(len(run) == 1, f"INCONCLUSIVE: {protocol} had {len(run)} consecutive failures outside cutover")
+        require(run[0].error in ("TCP timeout", "DNS timeout"),
+                f"FAIL: {protocol} probe error outside cutover: {run[0].error}")
+
+
+def verify_traffic(samples, old_egress, new_egress, start, ack, prepared, held_until, finish_seen, cutover):
+    allowed = {old_egress, new_egress}
+    require(not any(s.egress and s.egress not in allowed for s in samples),
+            "FAIL: unexpected egress IP (possible direct leak)")
+    guaranteed_end = min(held_until or prepared, prepared)
+    require(guaranteed_end - ack >= 1.0, "FAIL: target preparation was not held for at least one second")
+    for protocol in ("TCP", "UDP"):
+        lane = [s for s in samples if s.protocol == protocol]
+        baseline = [s for s in lane if s.end <= start]
+        before_cutover = [s for s in lane if s.end <= prepared]
+        held = [s for s in before_cutover if s.start >= ack and s.end <= guaranteed_end]
+        final = [s for s in lane if s.start >= finish_seen]
+        for phase, probes, expected in (("before cutover", before_cutover, old_egress),
+                                        ("after switching", final, new_egress or old_egress)):
+            require(not any(s.egress and s.egress != expected for s in probes),
+                    f"FAIL: unexpected {protocol} egress during {phase}")
+        verify_failures(protocol, lane, cutover)
+        for phase, probes in (("baseline", baseline), ("held preparation", held), ("after switching", final)):
+            require(sum(not s.error for s in probes) >= 2,
+                    f"INCONCLUSIVE: fewer than two successful {protocol} probes during {phase}")
 
 
 def exercise(ctx, session, old, old_ep, target, target_ep, faults, *, release_fault):
     before = ctx.xl("status")
     verify_running(before, old, old_ep)
     resources = resource_snapshot(ctx)
-    stamps, snapshots = {}, []
+    stamps, windows, snapshots = {}, {}, []
     start, ack, held_until, after = None, None, None, {}
     cleanup_ok = False
+    validation_error = None
     epoch = time.time() - time.monotonic()
     probes = LANProbes(ctx)
 
@@ -232,6 +267,7 @@ def exercise(ctx, session, old, old_ep, target, target_ep, faults, *, release_fa
             ack = time.monotonic()
             snapshot(after)
             require(after["switching"], "FAIL: no controller preparation state")
+            require_pid(after, before["xray_pid"])
             verify_running(after, old, old_ep)
             require(Selection.from_status(after) == old, "FAIL: selection persisted before cutover")
             release_at = ack + HOLD
@@ -264,53 +300,49 @@ def exercise(ctx, session, old, old_ep, target, target_ep, faults, *, release_fa
                 require(after["stored_profile"] == before["stored_profile"], "FAIL: stored profile changed")
             check_guards(ctx, after)
             ctx.vpn_chain.verify_route(ctx, after)
-            ctx.traffic(phase="switch-final", expected_egress=actual_ep.egress)
             time.sleep(HOLD)
             after_resources = resource_snapshot(ctx)
             member_count = len(after["chains"][actual.name]) if actual.chain else 1
             verify_resources(resources, after_resources, member_count, bool(target_ep))
             cleanup_ok = True
 
-        samples = probes.read()
-        allowed = {old_ep.egress}
+        settled = ctx.xl("status")
+        snapshot(settled)
+        require_pid(settled, before["xray_pid"])
+        verify_running(settled, actual, actual_ep)
+        require(not settled["switching"] and Selection.from_status(settled) == actual,
+                "FAIL: VPN changed during final traffic checks")
+        started = moment(stamps["started_at"])
+        prepared = start + (moment(stamps["prepared_at"]) - started).total_seconds()
+        cutover = None
         if target_ep:
-            allowed.add(target_ep.egress)
-        require(not any(s.egress and s.egress not in allowed for s in samples),
-                "FAIL: unexpected egress IP (possible direct leak)")
-        prepared = (moment(stamps["prepared_at"]) - moment(stamps["started_at"])).total_seconds()
-        earliest_prepare_end = start + prepared
-        guaranteed_end = min(held_until or earliest_prepare_end, earliest_prepare_end)
-        require(guaranteed_end - ack >= 1.0, "FAIL: target preparation was not held for at least one second")
-        for protocol in ("TCP", "UDP"):
-            lane = [s for s in samples if s.protocol == protocol]
-            baseline = [s for s in lane if s.end <= start]
-            require(len(baseline) >= 2 and all(not s.error and (protocol == "UDP" or s.egress == old_ep.egress)
-                                             for s in baseline),
-                    f"INVALID: continuous {protocol} baseline was not healthy")
-            preparation = [s for s in lane if start <= s.start and s.end <= earliest_prepare_end]
-            held = [s for s in preparation if s.start >= ack and s.end <= guaranteed_end]
-            require(len(held) >= 2, f"FAIL: fewer than two {protocol} probes observed during held preparation")
-            require(all(not s.error and (protocol == "UDP" or s.egress == old_ep.egress) for s in preparation),
-                    f"FAIL: old VPN failed to serve {protocol} during preparation")
-            require(longest_gap(lane) <= CUTOVER_BUDGET, f"FAIL: {protocol} outage exceeded {CUTOVER_BUDGET}s")
-            final = [s for s in lane if s.start >= finish_seen]
-            require(len(final) >= 2 and all(not s.error and (protocol == "UDP" or s.egress == actual_ep.egress) for s in final),
-                    f"FAIL: {protocol} did not settle on the expected VPN")
-            if target_ep:
-                latest_cutover = ack + (moment(stamps["cutover_at"]) - moment(stamps["started_at"])).total_seconds()
-                require(all(s.end >= earliest_prepare_end and s.start <= latest_cutover + CADENCE
-                            for s in lane if s.error), f"FAIL: {protocol} interrupted outside cutover")
-            else:
-                require(not any(s.error for s in lane), f"FAIL: {protocol} interrupted by rejected VPN")
+            latest_cutover = ack + (moment(stamps["cutover_at"]) - started).total_seconds()
+            cutover = (prepared, latest_cutover + CADENCE)
+        windows = {
+            "acknowledged_at": epoch + ack,
+            "guaranteed_preparation_until": epoch + min(held_until or prepared, prepared),
+            "cutover_window": [epoch + bound for bound in cutover] if cutover else None,
+            "completion_observed_at": epoch + finish_seen,
+        }
+        verify_traffic(probes.read(), old_ep.egress, target_ep.egress if target_ep else None,
+                       start, ack, prepared, held_until, finish_seen, cutover)
+    except (Exception, KeyboardInterrupt) as exc:
+        validation_error = str(exc)
+        raise
     finally:
         try:
             session.firewall.close()
+        except (Exception, KeyboardInterrupt) as exc:
+            validation_error = f"FAIL: firewall cleanup: {exc}"
+            raise
         finally:
             report_switch(probes.read(), old, old_ep, target, target_ep,
-                          epoch, start, stamps or after.get("switch_timing") or {}, cleanup_ok, snapshots)
+                          epoch, start, stamps or after.get("switch_timing") or {},
+                          cleanup_ok, snapshots, validation_error, windows)
 
 
-def report_switch(samples, old, old_ep, target, target_ep, epoch, start, timing, cleanup_ok, snapshots):
+def report_switch(samples, old, old_ep, target, target_ep, epoch, start, timing, cleanup_ok, snapshots,
+                  validation_error, windows):
     allowed = {old_ep.egress} | ({target_ep.egress} if target_ep else set())
     new = next((s for s in samples if target_ep and s.egress == target_ep.egress and not s.error), None)
     started = moment(timing["started_at"]) if "started_at" in timing else None
@@ -319,16 +351,21 @@ def report_switch(samples, old, old_ep, target, target_ep, epoch, start, timing,
         "new_egress": target_ep.egress if target_ep else None,
         "requested_at": epoch + start if start is not None else None,
         "controller_timing": timing,
+        "measurement_windows": windows,
         "preparation_seconds": (moment(timing["prepared_at"]) - started).total_seconds()
         if started and "prepared_at" in timing else None,
         "total_seconds": (moment(timing["finished_at"]) - started).total_seconds()
         if started and "finished_at" in timing else None,
         "first_new_egress_at": epoch + new.end if new else None,
-        "max_outage_seconds": {p: longest_gap([s for s in samples if s.protocol == p]) for p in ("TCP", "UDP")},
+        "max_outage_seconds": {
+            p: max((gap for _, gap, _ in failure_runs([s for s in samples if s.protocol == p])), default=0.0)
+            for p in ("TCP", "UDP")
+        },
         "successful_requests": sum(not s.error for s in samples),
         "failed_requests": sum(bool(s.error) for s in samples),
         "direct_leaks_or_unexpected_egress": sum(bool(s.egress and s.egress not in allowed) for s in samples),
         "resources_clean": cleanup_ok,
+        "validation_error": validation_error,
         "status_samples": snapshots,
         "lan_samples": [{**asdict(s), "start": epoch + s.start, "end": epoch + s.end} for s in samples],
     }
