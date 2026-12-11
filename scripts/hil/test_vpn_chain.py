@@ -154,6 +154,14 @@ class VPNChainTest(unittest.TestCase):
         failover["prepared_at"] = "2026-12-10T10:00:17Z"
         with redirect_stdout(io.StringIO()):
             verify_prepared_failover(before, after, failover, "primary", early)
+        failover.update(time="2026-12-10T10:00:35Z", prepared_at="2026-12-10T10:00:34Z")
+        with redirect_stdout(io.StringIO()):
+            verify_prepared_failover(before, after, failover, "primary", early)
+        for applied, prepared in (("34", "35"), ("37", "36")):
+            with self.subTest(applied=applied, prepared=prepared):
+                failover.update(time=f"2026-12-10T10:00:{applied}Z", prepared_at=f"2026-12-10T10:00:{prepared}Z")
+                with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "unexpected standby result"):
+                    verify_prepared_failover(before, after, failover, "primary", early)
 
     def test_restart_does_not_let_runner_remove_fault_before_readback(self):
         fixture = FirewallFixture()

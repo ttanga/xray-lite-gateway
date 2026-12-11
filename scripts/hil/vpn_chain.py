@@ -14,6 +14,7 @@ HOOK = f"-A OUTPUT -j {CHAIN}"
 CREATE = f"-N {CHAIN}"
 GUARDS = ("guard_ipv4", "guard_ipv6")
 HEALTH_INTERVAL = 15  # Controller standby result lifetime, in seconds.
+HEALTH_TIMEOUT = 5
 
 
 @dataclass(frozen=True)
@@ -251,6 +252,9 @@ def wait_transition(ctx, before, reason, profile, pid):
     def transitioned():
         s = ctx.xl("status")
         require_pid(s, pid)
+        if reason == "failover" and s["state"] == "waiting_vpn":
+            require(not s["capture"] and all(s.get(key) for key in GUARDS),
+                    "FAIL: LAN protection was interrupted while waiting for standby")
         event = next((e for e in reversed(s["failover_events"]) if event_key(e) not in previous
                       and e["chain"] == ctx.vpn_chain.name and e["reason"] == reason
                       and e.get("profile", "") == profile), None)
@@ -338,8 +342,14 @@ def verify_prepared_failover(before, after, event, primary, early):
     age = None
     try:
         require(failed and used, "FAIL: failover did not report consuming a standby probe at the failure threshold")
-        age = (moment(failed["time"]) - moment(used)).total_seconds()
-        require(moment(early) <= moment(used) and 0 < age <= HEALTH_INTERVAL,
+        used_at, failed_at, applied_at = moment(used), moment(failed["time"]), moment(event["time"])
+        # Concurrent standby can finish after the third active failure.
+        # A completion after the threshold must still predate route activation.
+        age = (failed_at - used_at).total_seconds()
+        waited = (used_at - failed_at).total_seconds()
+        fresh = (0 < age <= HEALTH_INTERVAL or
+                 0 <= waited <= HEALTH_TIMEOUT and 0 <= (applied_at - used_at).total_seconds() <= HEALTH_INTERVAL)
+        require(moment(early) <= used_at <= applied_at and fresh,
                 f"FAIL: failover used an unexpected standby result ({used}, age {age:.3f}s)")
     except RuntimeError:
         print("VPN_CHAIN_PREPARED_FAILOVER_DIAGNOSTICS", json.dumps({

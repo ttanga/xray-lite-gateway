@@ -126,6 +126,7 @@ type chainRun struct {
 	cursor               int
 	left                 int
 	priorityDue          bool
+	waitingStandby       bool
 	exhausted            bool
 	nextAt               time.Time
 	transition           string
@@ -181,7 +182,7 @@ func (chain *chainRun) nextProbe(now time.Time) (index int, traffic, ready bool)
 
 func (chain *chainRun) activate(now time.Time, index int, reason string) {
 	chain.active, chain.lost, chain.failures, chain.cursor = index, -1, 0, 0
-	chain.priorityDue, chain.exhausted = false, false
+	chain.priorityDue, chain.exhausted, chain.waitingStandby = false, false, false
 	chain.nextAt, chain.transition = now.Add(healthInterval), reason
 	chain.transitionPreparedAt = nil
 	clear(chain.successes)
@@ -209,17 +210,7 @@ func (c *controller) applyProbe(now time.Time, index int, traffic, healthy bool)
 		chain.active, chain.lost, chain.nextAt = -1, index, now
 		chain.cursor, chain.left = (index+1)%len(chain.names), len(chain.names)-1
 		clear(chain.successes)
-		for i := index + 1; i < len(chain.names); i++ {
-			age := now.Sub(chain.prepared[i])
-			if !chain.prepared[i].IsZero() && age > 0 && age <= healthInterval {
-				chain.activate(now, i, "failover")
-				preparedAt := chain.prepared[i].UTC()
-				chain.transitionPreparedAt = &preparedAt
-				break
-			}
-		}
-		c.cancelAux(true)
-		clear(chain.prepared)
+		c.resolveStandby(now, false)
 		if chain.active < 0 && chain.left == 0 {
 			c.exhaustChain(now)
 		}
@@ -252,6 +243,36 @@ func (c *controller) applyProbe(now time.Time, index int, traffic, healthy bool)
 		c.exhaustChain(now)
 	}
 	return false
+}
+
+// resolveStandby uses completed checks without waiting on the controller loop.
+// If no result is ready at the threshold, the existing probe deadlines bound
+// the wait. During that wait a pending higher-priority reserve goes first.
+func (c *controller) resolveStandby(now time.Time, waitForPriority bool) {
+	chain := c.chain
+	pending := false
+	for i := chain.lost + 1; i < len(chain.names); i++ {
+		check := c.auxHealth[i]
+		prepared := chain.prepared[i]
+		switch {
+		case !prepared.IsZero() && !now.Before(prepared) && now.Sub(prepared) <= healthInterval:
+			chain.activate(now, i, "failover")
+			preparedAt := prepared.UTC()
+			chain.transitionPreparedAt = &preparedAt
+			c.cancelAux(true)
+			clear(chain.prepared)
+			return
+		case check != nil && !check.manual, prepared.After(now):
+			pending = true
+			if waitForPriority {
+				return
+			}
+		}
+	}
+	chain.waitingStandby = pending
+	if !pending {
+		clear(chain.prepared)
+	}
 }
 
 func (c *controller) exhaustChain(now time.Time) {
@@ -298,14 +319,24 @@ func (c *controller) resetChain() {
 	c.chain = nil
 }
 
-func (c *controller) startHealthCheck(now time.Time) {
+func (c *controller) startHealthCheck(now time.Time) bool {
 	if c.switching != nil || c.health != nil || !c.desired || c.suspended || c.guardPending || c.chain == nil ||
 		c.waitingNetwork || !c.retryAt.IsZero() || c.pid() == 0 {
-		return
+		return false
+	}
+	if c.chain.waitingStandby {
+		c.resolveStandby(now, true)
+		if c.chain.active >= 0 {
+			_ = c.attemptStart(now)
+			return true
+		}
+		if c.chain.waitingStandby {
+			return false
+		}
 	}
 	index, active, ready := c.chain.nextProbe(now)
 	if !ready {
-		return
+		return false
 	}
 	if check := c.auxHealth[index]; check != nil {
 		check.cancel()
@@ -315,6 +346,9 @@ func (c *controller) startHealthCheck(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
 	check := &healthCheck{index: index, active: active, child: c.child, cancel: cancel, result: make(chan bool, 1)}
 	c.health = check
+	if active && c.chain.failures > 0 {
+		c.prepareStandby(index)
+	}
 	probe := probeChainHTTPS
 	go func() {
 		defer cancel()
@@ -323,6 +357,7 @@ func (c *controller) startHealthCheck(now time.Time) {
 		check.latencyMS = max(1, time.Since(started).Milliseconds())
 		check.result <- healthy
 	}()
+	return false
 }
 
 func (c *controller) finishHealthCheck(now time.Time, check *healthCheck, healthy bool) bool {
@@ -347,16 +382,20 @@ func (c *controller) finishHealthCheck(now time.Time, check *healthCheck, health
 	c.countCheck(c.chain.names[check.index], healthy, check.latencyMS)
 
 	changed := c.applyProbe(now, check.index, check.active, healthy)
-	if check.active && !healthy && c.chain.active >= 0 && c.chain.failures > 0 {
-		for i := c.chain.active + 1; i < len(c.chain.names); i++ {
-			c.startAux(i, false)
-		}
+	if check.active && !healthy && c.chain.active >= 0 && c.chain.failures == 1 {
+		c.prepareStandby(check.index)
 	}
 	if changed {
 		_ = c.attemptStart(now)
 		return true
 	}
 	return true
+}
+
+func (c *controller) prepareStandby(active int) {
+	for i := active + 1; i < len(c.chain.names); i++ {
+		c.startAux(i, false)
+	}
 }
 
 var healthRoots = sync.OnceValue(func() *x509.CertPool {
@@ -468,7 +507,11 @@ func (c *controller) collectAux() bool {
 			}
 			c.countCheck(c.chain.names[i], healthy, check.latencyMS)
 
-			if !check.manual && c.chain.failures > 0 && i > c.chain.active {
+			active := c.chain.active
+			if c.chain.waitingStandby {
+				active = c.chain.lost
+			}
+			if !check.manual && c.chain.failures > 0 && i > active {
 				if healthy {
 					c.chain.prepared[i] = check.finishedAt
 				} else {

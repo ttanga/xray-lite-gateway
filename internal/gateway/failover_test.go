@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"os"
@@ -13,6 +14,12 @@ import (
 )
 
 func TestChainLifecycle(t *testing.T) {
+	probeHTTPS := probeChainHTTPS
+	t.Cleanup(func() { probeChainHTTPS = probeHTTPS })
+	probeChainHTTPS = func(ctx context.Context, _, _ string, _ *x509.CertPool) bool {
+		<-ctx.Done()
+		return false
+	}
 	c := controller{home: t.TempDir(), run: t.TempDir(), boot: "test", version: "test"}
 	c.xray = filepath.Join(c.home, "xray")
 	if err := os.WriteFile(c.xray, []byte("#!/bin/sh\ncase \" $* \" in *' -test '*) exit 0;; esac\nexec /bin/sleep 300\n"), 0700); err != nil {
@@ -130,6 +137,9 @@ func TestChainLifecycle(t *testing.T) {
 		if !ready || c.chain.names[index] != profile || active != traffic {
 			t.Fatalf("unexpected probe: profile=%s active=%t ready=%t", c.chain.names[index], active, ready)
 		}
+		if active && c.chain.failures > 0 {
+			c.prepareStandby(index)
+		}
 		check := &healthCheck{index: index, active: active, child: c.child, cancel: func() {}}
 		c.health = check
 		c.finishHealthCheck(now, check, healthy)
@@ -211,6 +221,23 @@ func TestChainLifecycle(t *testing.T) {
 	for range failureLimit {
 		probe("primary", true, false)
 	}
+	s = c.report()
+	assertTraffic(s, "")
+	if s.State != "waiting_vpn" || !c.chain.waitingStandby || c.chain.applied != -1 {
+		t.Fatalf("waiting for standby must block LAN behind both guards: %+v", s)
+	}
+	backup := c.auxHealth[1]
+	c.startHealthCheck(now)
+	if backup == nil || c.auxHealth[1] != backup || c.health != nil {
+		t.Fatal("controller replaced the standby probe still in progress")
+	}
+	backup.cancel()
+	unavailable := make(chan bool, 1)
+	unavailable <- false
+	c.auxHealth[1] = &healthCheck{child: c.child, cancel: func() {}, result: unavailable, finishedAt: now.Add(time.Second)}
+	c.collectAux()
+	now = now.Add(time.Second)
+	c.resolveStandby(now, true)
 	s = probe("backup", false, false)
 	assertTraffic(s, "")
 	assertChild()
@@ -273,6 +300,151 @@ func TestThresholdDoesNotReuseExpiredOrUnsuccessfulStandby(t *testing.T) {
 				t.Fatalf("invalid standby result bypassed candidate search: %+v", c.chain)
 			}
 		})
+	}
+}
+
+func TestStandbyRefreshRunsWithActiveChecks(t *testing.T) {
+	c := controller{desired: true, child: &child{process: &os.Process{Pid: 42}, done: make(chan struct{})}}
+	c.chain = newChainRun(Profiles{ActiveChain: "home", Chains: map[string][]string{"home": {"primary", "backup"}}})
+	now := time.Now()
+	c.chain.activate(now, 0, "")
+	probe := probeChainHTTPS
+	t.Cleanup(func() {
+		c.cancelHealthCheck()
+		probeChainHTTPS = probe
+	})
+	probeChainHTTPS = func(ctx context.Context, _, _ string, _ *x509.CertPool) bool {
+		<-ctx.Done()
+		return false
+	}
+	finishActive := func(healthy bool) {
+		check := c.health
+		check.cancel()
+		<-check.result
+		c.finishHealthCheck(now, check, healthy)
+	}
+
+	now = c.chain.nextAt
+	c.startHealthCheck(now)
+	if c.health == nil || c.auxHealth[1] != nil {
+		t.Fatal("the first active probe must run alone")
+	}
+	finishActive(false)
+	first := c.auxHealth[1]
+	if first == nil {
+		t.Fatal("the first failure did not start standby")
+	}
+	first.cancel()
+	<-first.result
+	first.result <- true
+	c.collectAux()
+
+	now = c.chain.nextAt
+	c.startHealthCheck(now)
+	refresh := c.auxHealth[1]
+	if c.health == nil || refresh == nil || refresh == first {
+		t.Fatal("the second active probe did not start a fresh standby probe")
+	}
+	finishActive(false)
+	c.prepareStandby(0)
+	if c.auxHealth[1] != refresh {
+		t.Fatal("an active failure duplicated standby already in progress")
+	}
+	refresh.cancel()
+	<-refresh.result
+	refresh.result <- true
+	c.collectAux()
+	now = c.chain.nextAt
+	c.startHealthCheck(now)
+	third := c.auxHealth[1]
+	if c.health == nil || third == nil || third == refresh || c.chain.prepared[1].IsZero() {
+		t.Fatal("the third active probe did not start a fresh standby probe")
+	}
+	finishActive(true)
+	if c.chain.failures != 0 || len(c.auxHealth) != 0 || !c.chain.prepared[1].IsZero() {
+		t.Fatal("primary recovery did not clear standby preparation")
+	}
+	select {
+	case <-third.result:
+	case <-time.After(time.Second):
+		t.Fatal("primary recovery did not cancel the standby worker")
+	}
+}
+
+func TestStandbyAndActiveCompletionOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		activeTime, standbyTime time.Duration
+		healthy                 bool
+		want                    int
+	}{
+		{"instant standby before active timeout", healthTimeout, time.Millisecond, true, 1},
+		{"instant active failure before standby", time.Millisecond, time.Second, true, 1},
+		{"both reach deadline standby result ready", healthTimeout, healthTimeout, true, 1},
+		{"active fails before standby times out", time.Millisecond, healthTimeout, false, -1},
+		{"standby times out before active result", healthTimeout, healthTimeout - time.Millisecond, false, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			c := controller{child: &child{done: make(chan struct{})}}
+			c.chain = newChainRun(Profiles{ActiveChain: "home", Chains: map[string][]string{"home": {"primary", "backup"}}})
+			c.chain.activate(start.Add(-time.Minute), 0, "")
+			c.chain.failures = failureLimit - 1
+			// An earlier success is already stale by the third active probe.
+			c.chain.prepared[1] = start.Add(-healthInterval)
+			result := make(chan bool, 1)
+			standby := start.Add(tc.standbyTime)
+			c.auxHealth = map[int]*healthCheck{1: {
+				child: c.child, cancel: func() {}, result: result, finishedAt: standby,
+			}}
+			if tc.standbyTime <= tc.activeTime {
+				result <- tc.healthy
+			}
+			c.applyProbe(start.Add(tc.activeTime), 0, true, false)
+			if tc.standbyTime > tc.activeTime {
+				if c.chain.active != -1 || !c.chain.waitingStandby || len(c.auxHealth) != 1 {
+					t.Fatal("the threshold did not preserve standby while blocking LAN")
+				}
+				result <- tc.healthy
+				c.collectAux()
+				c.resolveStandby(standby, true)
+			}
+			if c.chain.active != tc.want || c.chain.waitingStandby {
+				t.Fatalf("active=%d, waiting=%t, want active=%d", c.chain.active, c.chain.waitingStandby, tc.want)
+			}
+			if tc.want >= 0 && (c.chain.transitionPreparedAt == nil || !c.chain.transitionPreparedAt.Equal(standby)) {
+				t.Fatal("failover did not use the completed standby probe")
+			}
+		})
+	}
+}
+
+func TestWaitingStandbyKeepsProfilePriority(t *testing.T) {
+	now := time.Now()
+	c := controller{child: &child{done: make(chan struct{})}}
+	c.chain = newChainRun(Profiles{ActiveChain: "home", Chains: map[string][]string{"home": {"primary", "first", "second"}}})
+	c.chain.activate(now.Add(-time.Minute), 0, "")
+	c.chain.failures = failureLimit - 1
+	c.auxHealth = make(map[int]*healthCheck)
+	for _, index := range []int{1, 2} {
+		c.auxHealth[index] = &healthCheck{child: c.child, cancel: func() {}, result: make(chan bool, 1)}
+	}
+	c.applyProbe(now, 0, true, false)
+	second := c.auxHealth[2]
+	second.finishedAt = now.Add(time.Second)
+	second.result <- true
+	c.collectAux()
+	c.resolveStandby(second.finishedAt, true)
+	if !c.chain.waitingStandby || c.chain.active != -1 {
+		t.Fatal("the lower-priority reserve bypassed the standby still in progress")
+	}
+	first := c.auxHealth[1]
+	first.finishedAt = now.Add(healthTimeout)
+	first.result <- true
+	c.collectAux()
+	c.resolveStandby(first.finishedAt, true)
+	if c.chain.active != 1 || c.chain.waitingStandby {
+		t.Fatal("the highest-priority available reserve was not selected")
 	}
 }
 

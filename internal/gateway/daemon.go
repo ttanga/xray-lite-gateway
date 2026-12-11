@@ -214,8 +214,12 @@ func controllerLoop(c *controller, queue <-chan operation, ticks <-chan time.Tim
 			statsChanged := c.pollTraffic(now)
 			cleanupChanged := sample && c.cleanupSwitch()
 
-			c.startHealthCheck(now)
-			if cleanupChanged || statsChanged || auxChanged || changed || lastRetry != c.retryAt || lastFailure != c.failure || snapshot.PID != c.pid() {
+			probeAt := now
+			if c.chain != nil && c.chain.waitingStandby {
+				probeAt = time.Now()
+			}
+			probeChanged := c.startHealthCheck(probeAt)
+			if probeChanged || cleanupChanged || statsChanged || auxChanged || changed || lastRetry != c.retryAt || lastFailure != c.failure || snapshot.PID != c.pid() {
 				snapshot = c.report()
 			}
 		}
