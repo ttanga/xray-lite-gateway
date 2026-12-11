@@ -44,16 +44,7 @@ class Scenario:
                 "exhausted": (Selection(fallback, True), None),
             }
             old, old_ep = selections[self.old]
-            start = session.command("select", **asdict(old), apply=True)
-            if not start["desired_running"]:
-                start = ctx.xl("start")
-            ctx.wait_switch(start)
-            before = ctx.ready(verify_low_latency=True)
-            verify_running(before, old, old_ep)
-            ctx.vpn_chain.verify_route(ctx, before)
-            ctx.hop, ctx.iface = ctx.vpn_chain.pixel_next_hop, ctx.vpn_chain.client_interface
-            ctx.validate_source()
-            check_guards(ctx, before)
+            prepare_running(ctx, session, old, old_ep)
             ctx.traffic(phase="switch-baseline", expected_egress=old_ep.egress)
             targets = (self.target, "exhausted") if self.target == "blocked" else (self.target,)
             for key in targets:
@@ -140,6 +131,20 @@ def verify_running(status, selection, endpoint):
     require(status["running_chain"] == (selection.name if selection.chain else "")
             and status["running_profile"] == endpoint.profile,
             "FAIL: running VPN differs from the expected selection")
+
+
+def prepare_running(ctx, session, selection, endpoint):
+    start = session.command("select", **asdict(selection), apply=True)
+    if not start["desired_running"]:
+        start = ctx.xl("start")
+    ctx.wait_switch(start)
+    status = ctx.ready(verify_low_latency=True)
+    verify_running(status, selection, endpoint)
+    ctx.vpn_chain.verify_route(ctx, status)
+    ctx.hop, ctx.iface = ctx.vpn_chain.pixel_next_hop, ctx.vpn_chain.client_interface
+    ctx.validate_source()
+    check_guards(ctx, status)
+    return status
 
 
 def resource_snapshot(ctx):
