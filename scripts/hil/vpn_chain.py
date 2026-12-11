@@ -330,13 +330,29 @@ def early_standby(ctx, before, pid):
 
 def verify_prepared_failover(before, after, event, primary, early):
     previous = {event_key(e) for e in before["failover_events"]}
-    failed = next((e for e in reversed(after["failover_events"]) if event_key(e) not in previous
-                   and e["chain"] == event["chain"] and e["reason"] == "profile_failed"
-                   and e.get("profile") == primary and moment(e["time"]) <= moment(event["time"])), None)
+    failures = [e for e in after["failover_events"] if event_key(e) not in previous
+                and e["chain"] == event["chain"] and e["reason"] == "profile_failed"]
+    failed = next((e for e in reversed(failures)
+                   if e.get("profile") == primary and moment(e["time"]) <= moment(event["time"])), None)
     used = event.get("prepared_at")
-    require(failed and used, "FAIL: failover did not report consuming a standby probe at the failure threshold")
-    age = (moment(failed["time"]) - moment(used)).total_seconds()
-    require(moment(early) <= moment(used) and 0 < age <= HEALTH_INTERVAL,
-            f"FAIL: failover used an unexpected standby result ({used}, age {age:.3f}s)")
+    age = None
+    try:
+        require(failed and used, "FAIL: failover did not report consuming a standby probe at the failure threshold")
+        age = (moment(failed["time"]) - moment(used)).total_seconds()
+        require(moment(early) <= moment(used) and 0 < age <= HEALTH_INTERVAL,
+                f"FAIL: failover used an unexpected standby result ({used}, age {age:.3f}s)")
+    except RuntimeError:
+        print("VPN_CHAIN_PREPARED_FAILOVER_DIAGNOSTICS", json.dumps({
+            "profile_failed_events": failures,
+            "matched_profile_failed": failed,
+            "failover_event": event,
+            "early_standby_at": early,
+            "prepared_age_seconds": age,
+            "active_probe_failures": after.get("active_probe_failures"),
+            "profile_health": after.get("profile_health"),
+            "profile_checked": after.get("profile_checked"),
+            "profile_probe_kinds": after.get("profile_probe_kinds"),
+        }), flush=True)
+        raise
     print(f"Standby probe completed at {early} after first failure; failover used {used} (age {age:.3f}s)",
           flush=True)

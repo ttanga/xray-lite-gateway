@@ -150,8 +150,12 @@ func TestChainLifecycle(t *testing.T) {
 		result <- true
 		preparedAt = now.Add(time.Second)
 		c.auxHealth[1] = &healthCheck{index: 1, child: c.child, cancel: func() {}, result: result, finishedAt: preparedAt}
-		// A queued monitor tick may be handled after both probes completed.
-		if !c.collectAux(now.Add(-time.Millisecond)) {
+		if c.chain.failures == failureLimit-1 {
+			// The next active result can be dispatched before the monitor
+			// tick that normally collects the completed standby result.
+			break
+		}
+		if !c.collectAux() {
 			t.Fatal("standby result was not collected")
 		}
 		s = c.report()
@@ -163,7 +167,9 @@ func TestChainLifecycle(t *testing.T) {
 	s = probe("primary", true, false)
 	assertTraffic(s, "backup")
 	last := s.FailoverEvents[len(s.FailoverEvents)-1]
-	if last.Reason != "failover" || last.PreparedAt == nil || !last.PreparedAt.Equal(preparedAt) || hilRules == "" {
+	failed := s.FailoverEvents[len(s.FailoverEvents)-2]
+	if failed.Reason != "profile_failed" || failed.Profile != "primary" ||
+		last.Reason != "failover" || last.PreparedAt == nil || !last.PreparedAt.Equal(preparedAt) || hilRules == "" {
 		t.Fatalf("failover did not use the standby result or removed the HIL fault: %+v", last)
 	}
 	assertTraffic(probe("backup", true, true), "backup")
@@ -236,6 +242,37 @@ func TestChainLifecycle(t *testing.T) {
 	}
 	if want := []string{"started", "profile_failed", "failover", "failback", "started", "profile_failed", "exhausted", "restored"}; !slices.Equal(reasons, want) {
 		t.Fatalf("events %v, want %v", reasons, want)
+	}
+}
+
+func TestThresholdDoesNotReuseExpiredOrUnsuccessfulStandby(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name    string
+		age     time.Duration
+		healthy bool
+	}{
+		{name: "completed more than one interval ago", age: healthInterval + time.Millisecond, healthy: true},
+		{name: "refresh reported failure", age: time.Second},
+		{name: "completed after threshold", age: -time.Millisecond, healthy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := controller{child: &child{done: make(chan struct{})}}
+			c.chain = newChainRun(Profiles{ActiveChain: "home", Chains: map[string][]string{"home": {"primary", "backup"}}})
+			c.chain.activate(now.Add(-time.Minute), 0, "")
+			c.chain.failures = failureLimit - 1
+			c.chain.prepared[1] = now.Add(-time.Second)
+			result := make(chan bool, 1)
+			result <- tc.healthy
+			c.auxHealth = map[int]*healthCheck{1: {
+				child: c.child, cancel: func() {}, result: result, finishedAt: now.Add(-tc.age),
+			}}
+			if !c.applyProbe(now, 0, true, false) || c.chain.active != -1 ||
+				c.chain.transitionPreparedAt != nil || len(c.auxHealth) != 0 ||
+				len(c.failoverEvents) != 1 || c.failoverEvents[0].Reason != "profile_failed" {
+				t.Fatalf("invalid standby result bypassed candidate search: %+v", c.chain)
+			}
+		})
 	}
 }
 

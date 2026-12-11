@@ -202,12 +202,16 @@ func (c *controller) applyProbe(now time.Time, index int, traffic, healthy bool)
 			chain.priorityDue = chain.active > 0
 			return false
 		}
+		// The active result can arrive before the monitor tick that collects
+		// standby results. Consume completed checks before clearing the cache.
+		c.collectAux()
 		c.recordFailover(now, chain.names[index], "profile_failed", nil)
 		chain.active, chain.lost, chain.nextAt = -1, index, now
 		chain.cursor, chain.left = (index+1)%len(chain.names), len(chain.names)-1
 		clear(chain.successes)
 		for i := index + 1; i < len(chain.names); i++ {
-			if !chain.prepared[i].IsZero() && now.Sub(chain.prepared[i]) <= healthInterval {
+			age := now.Sub(chain.prepared[i])
+			if !chain.prepared[i].IsZero() && age > 0 && age <= healthInterval {
 				chain.activate(now, i, "failover")
 				preparedAt := chain.prepared[i].UTC()
 				chain.transitionPreparedAt = &preparedAt
@@ -442,7 +446,7 @@ func (c *controller) startAux(index int, manual bool) {
 	}()
 }
 
-func (c *controller) collectAux(now time.Time) bool {
+func (c *controller) collectAux() bool {
 	changed := false
 	for i, check := range c.auxHealth {
 		select {
@@ -456,8 +460,6 @@ func (c *controller) collectAux(now time.Time) bool {
 			if check.manual {
 				kind = "manual"
 			}
-			// A monitor tick can have been queued before the active failure
-			// that launched this check. Report the probe's actual completion.
 			c.recordHealth(check.finishedAt, i, kind, healthy)
 			if healthy {
 				c.chain.latencyMS[i] = check.latencyMS
@@ -468,10 +470,7 @@ func (c *controller) collectAux(now time.Time) bool {
 
 			if !check.manual && c.chain.failures > 0 && i > c.chain.active {
 				if healthy {
-					c.chain.prepared[i] = now
-					if now.Before(check.finishedAt) {
-						c.chain.prepared[i] = check.finishedAt
-					}
+					c.chain.prepared[i] = check.finishedAt
 				} else {
 					c.chain.prepared[i] = time.Time{}
 				}

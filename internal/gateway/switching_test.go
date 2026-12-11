@@ -264,7 +264,7 @@ func verifyPeriodicStandbyAfterSwitch(t *testing.T, c *controller, running statu
 		t.Fatal("standby probe did not run")
 	}
 	deadline := time.Now().Add(time.Second)
-	for !c.collectAux(time.Now()) {
+	for !c.collectAux() {
 		if time.Now().After(deadline) {
 			t.Fatal("standby probe did not complete")
 		}

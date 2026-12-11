@@ -136,13 +136,20 @@ class VPNChainTest(unittest.TestCase):
         ctx.xl.return_value["profile_probe_kinds"]["backup"] = "manual"
         self.assertIsNone(early_standby(ctx, before, 200))
         threshold = "2026-12-10T10:00:30Z"
-        after = {"failover_events": [{"time": threshold, "chain": "hil", "profile": "primary",
-                                      "reason": "profile_failed"}]}
+        after = {**ctx.xl.return_value,
+                 "failover_events": [{"time": threshold, "chain": "hil", "profile": "primary",
+                                     "reason": "profile_failed"}], "edit_link": "secret"}
         failover = {"chain": "hil", "time": threshold}
-        with self.assertRaisesRegex(RuntimeError, "did not report consuming"):
+        with redirect_stdout(io.StringIO()) as output, self.assertRaisesRegex(RuntimeError, "did not report consuming"):
             verify_prepared_failover(before, after, failover, "primary", early)
+        self.assertNotIn("secret", output.getvalue())
+        diagnostic = json.loads(output.getvalue().split(" ", 1)[1])
+        self.assertEqual(diagnostic["matched_profile_failed"], after["failover_events"][0])
+        self.assertEqual(diagnostic["failover_event"], failover)
+        self.assertEqual(diagnostic["early_standby_at"], early)
+        self.assertEqual(diagnostic["profile_checked"]["backup"], early)
         failover["prepared_at"] = early
-        with self.assertRaisesRegex(RuntimeError, "unexpected standby result"):
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "unexpected standby result"):
             verify_prepared_failover(before, after, failover, "primary", early)
         failover["prepared_at"] = "2026-12-10T10:00:17Z"
         with redirect_stdout(io.StringIO()):
