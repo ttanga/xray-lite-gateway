@@ -18,9 +18,12 @@ func TestLiveVPNSwitch(t *testing.T) {
 		name, selectJSON, want  string
 		healthy                 []int
 		badRoute, partial, stop bool
+		stagedRestart           bool
 	}{
 		{name: "profile", selectJSON: `{"name":"target","apply":true}`, want: "target", healthy: []int{0}},
 		{name: "chain primary", selectJSON: `{"name":"chain","chain":true,"apply":true}`, want: "target", healthy: []int{0, 1}},
+		{name: "periodic probes after staged restart", selectJSON: `{"name":"chain","chain":true}`, want: "target",
+			healthy: []int{0, 1}, stagedRestart: true},
 		{name: "chain fallback", selectJSON: `{"name":"chain","chain":true,"apply":true}`, want: "backup", healthy: []int{1}},
 		{name: "unavailable", selectJSON: `{"name":"target","apply":true}`, want: "old"},
 		{name: "route readback error", selectJSON: `{"name":"target","apply":true}`, want: "old", healthy: []int{0}, badRoute: true},
@@ -138,6 +141,12 @@ func TestLiveVPNSwitch(t *testing.T) {
 				t.Fatalf("start: %+v", start)
 			}
 			sw, _ := c.execute(request{Action: "select", Data: []byte(tc.selectJSON)})
+			if tc.stagedRestart {
+				if !sw.OK || !sw.SelectionPending || sw.Switching {
+					t.Fatalf("staged selection: %+v", sw)
+				}
+				sw, _ = c.execute(request{Action: "restart"})
+			}
 			if !sw.OK || !sw.Switching || !sw.Capture || sw.RunningProfile != "old" || sw.PID != start.PID {
 				t.Fatalf("during switch: %+v", sw)
 			}
@@ -198,6 +207,76 @@ func TestLiveVPNSwitch(t *testing.T) {
 				len(rules) != c.handlers.count+1 || lan < 0 || !strings.HasPrefix(rules[lan].OutboundTag, c.handlers.prefix()) {
 				t.Fatalf("routing or abandoned handlers remain: %v %v %v", rules, inbounds, outbounds)
 			}
+			if tc.stagedRestart {
+				verifyPeriodicStandbyAfterSwitch(t, &c, result)
+			}
 		})
+	}
+}
+
+func verifyPeriodicStandbyAfterSwitch(t *testing.T, c *controller, running status) {
+	t.Helper()
+	bank := vpnHandlers{bank: 1}
+	primary, standby := bank.socket(c.run, 0), bank.socket(c.run, 1)
+	sockets := make(chan string, 2)
+	probe := probeChainHTTPS
+	t.Cleanup(func() { probeChainHTTPS = probe })
+	probeChainHTTPS = func(_ context.Context, socket, _ string, _ *x509.CertPool) bool {
+		sockets <- socket
+		return socket == standby
+	}
+
+	due := c.chain.nextAt
+	if running.SwitchTiming == nil || running.SwitchTiming.CutoverAt == nil ||
+		due.Sub(*running.SwitchTiming.CutoverAt) != healthInterval {
+		t.Fatal("cutover did not schedule the first active probe at the regular interval")
+	}
+	early := due.Add(-time.Second)
+	// Like the daemon tick: inspect the LAN before asking for a probe.
+	c.maintain(early, true, running)
+	c.startHealthCheck(early)
+	if c.health != nil {
+		t.Fatal("periodic health check started before its deadline")
+	}
+	c.startHealthCheck(due)
+	check := c.health
+	if check == nil || !check.active || check.index != 0 {
+		t.Fatalf("periodic primary check did not start after cutover (guardPending=%t)", c.guardPending)
+	}
+	select {
+	case healthy := <-check.result:
+		if healthy || <-sockets != primary || !c.finishHealthCheck(time.Now(), check, healthy) {
+			t.Fatal("primary check did not report a failure through the applied handler")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("periodic primary probe did not complete")
+	}
+	backup := c.auxHealth[1]
+	if backup == nil {
+		t.Fatal("first primary failure did not launch the standby check")
+	}
+	select {
+	case socket := <-sockets:
+		if socket != standby {
+			t.Fatalf("standby used %q, want %q", socket, standby)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("standby probe did not run")
+	}
+	deadline := time.Now().Add(time.Second)
+	for !c.collectAux(time.Now()) {
+		if time.Now().After(deadline) {
+			t.Fatal("standby probe did not complete")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	result := c.report()
+	if result.ActiveProbeFailures != 1 || result.ProfileProbeKinds["target"] != "active" ||
+		result.ProfileProbeKinds["backup"] != "standby" || result.ProfileHealth["backup"] != "available" ||
+		result.ProfileHealth["target"] != "unavailable" ||
+		result.ProfileChecked["backup"].Before(result.ProfileChecked["target"]) ||
+		result.State != "running" || result.PID != running.PID || result.RunningProfile != running.RunningProfile ||
+		!result.GuardIPv4 || !result.GuardIPv6 || !result.Capture {
+		t.Fatalf("unexpected status after first primary failure: %+v", result)
 	}
 }

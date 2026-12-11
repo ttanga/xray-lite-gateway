@@ -260,6 +260,9 @@ func (c *controller) maintain(now time.Time, sample bool, previous status) bool 
 	if err == nil && saved != nil && reflect.DeepEqual(current, *saved) &&
 		previous.PID != 0 && previous.GuardIPv4 && previous.GuardIPv6 && previous.Capture == wantCapture &&
 		previous.ListenerGuard && previous.PolicyRouting && previous.Listeners && current.verifyRoute() == nil {
+		// A live selection applied by Restart keeps the existing guards and
+		// bypasses attemptStart, which normally clears this flag.
+		c.guardPending = false
 		return false
 	}
 	_ = c.attemptStart(now)

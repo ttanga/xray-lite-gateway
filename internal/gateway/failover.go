@@ -270,6 +270,8 @@ type healthCheck struct {
 	finishedAt time.Time
 }
 
+var probeChainHTTPS = probeHTTPS
+
 func (c *controller) cancelAux(preparationOnly bool) {
 	for i, check := range c.auxHealth {
 		if !preparationOnly || !check.manual {
@@ -309,10 +311,11 @@ func (c *controller) startHealthCheck(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
 	check := &healthCheck{index: index, active: active, child: c.child, cancel: cancel, result: make(chan bool, 1)}
 	c.health = check
+	probe := probeChainHTTPS
 	go func() {
 		defer cancel()
 		started := time.Now()
-		healthy := probeHTTPS(ctx, socket, healthURL, healthRoots())
+		healthy := probe(ctx, socket, healthURL, healthRoots())
 		check.latencyMS = max(1, time.Since(started).Milliseconds())
 		check.result <- healthy
 	}()
@@ -428,10 +431,11 @@ func (c *controller) startAux(index int, manual bool) {
 	check := &healthCheck{index: index, manual: manual, child: c.child, cancel: cancel, result: make(chan bool, 1)}
 	c.auxHealth[index] = check
 	socket := c.handlers.socket(c.run, index)
+	probe := probeChainHTTPS
 	go func() {
 		defer cancel()
 		started := time.Now()
-		healthy := probeHTTPS(ctx, socket, healthURL, healthRoots())
+		healthy := probe(ctx, socket, healthURL, healthRoots())
 		check.finishedAt = time.Now()
 		check.latencyMS = max(1, check.finishedAt.Sub(started).Milliseconds())
 		check.result <- healthy
