@@ -342,6 +342,7 @@ class TrafficTest(unittest.TestCase):
         self.ctx.hop, self.ctx.iface = "192.0.2.1", "en0"
         self.route = {"gateway": self.ctx.hop, "interface": self.ctx.iface}
         self.ctx.route = Mock(return_value=self.route)
+        self.ctx.xl = Mock(return_value={})
 
     def test_tcp_failure_categories_and_metrics(self):
         cases = (
@@ -355,7 +356,8 @@ class TrafficTest(unittest.TestCase):
                 result = SimpleNamespace(returncode=code,
                                          stdout=body + f"\nHIL_CURL {status} 0.020000 0.040000 0.050000",
                                          stderr="curl: test network error\nAuthorization: Bearer secret")
-                with patch("hil.context.run", return_value=result), self.assertRaisesRegex(RuntimeError, reason) as raised:
+                with patch("hil.context.run", return_value=result), redirect_stderr(io.StringIO()), \
+                     self.assertRaisesRegex(RuntimeError, reason) as raised:
                     self.ctx.traffic(phase="baseline")
                 error = str(raised.exception)
                 for detail in ("reboot_running/baseline TCP", "actual next hop=192.0.2.1",
@@ -363,6 +365,42 @@ class TrafficTest(unittest.TestCase):
                                "connect=0.020000s", "TLS complete=0.040000s", "total=0.050000s"):
                     self.assertIn(detail, error)
                 self.assertNotIn("secret", error)
+
+    def test_wrong_egress_captures_allowlisted_status_and_preserves_failure(self):
+        self.ctx.scenario = "reboot_stopped"
+        checked = "2026-12-12T12:00:00Z"
+        event = {"time": checked, "chain": "home", "profile": "backup", "reason": "failover"}
+        self.ctx.xl.return_value = {
+            "state": "running", "active_chain": "home", "running_chain": "home", "running_profile": "backup",
+            "chains": {"home": ["primary", "backup"]}, "profile_health": {"primary": "unavailable"},
+            "profile_checked": {"primary": checked}, "profile_probe_kinds": {"primary": "candidate"},
+            "guard_ipv4": True, "guard_ipv6": True, "capture": True,
+            "failover_events": [{**event, "extra": "private-event"}],
+            "edit_link": "private-link", "profile_servers": {"primary": "private-endpoint"},
+        }
+        result = SimpleNamespace(returncode=0, stdout="ip=198.51.100.5\n\nHIL_CURL 200 0.02 0.04 0.05", stderr="")
+        for status_error in (None, RuntimeError("private-error")):
+            with self.subTest(status_error=bool(status_error)):
+                self.ctx.xl.reset_mock(side_effect=True)
+                self.ctx.xl.side_effect = status_error
+                with patch("hil.context.run", return_value=result) as probe, redirect_stderr(io.StringIO()) as log, \
+                     self.assertRaisesRegex(RuntimeError, "wrong egress IP"):
+                    self.ctx.traffic()
+                log = log.getvalue()
+                self.assertTrue(log.startswith("HIL_EGRESS_DIAGNOSTICS "))
+                self.assertNotIn("private-", log)
+                snapshot = json.loads(log.split(" ", 1)[1])
+                self.assertEqual((snapshot["scenario"], snapshot["phase"]), ("reboot_stopped", "recovered"))
+                self.ctx.xl.assert_called_once_with("status")
+                probe.assert_called_once()
+                if status_error:
+                    self.assertEqual(snapshot["status_error"], "RuntimeError")
+                else:
+                    self.assertEqual(snapshot["running_profile"], "backup")
+                    self.assertEqual(snapshot["chain_members"], {"home": ["primary", "backup"]})
+                    self.assertEqual(snapshot["profile_checked"], {"primary": checked})
+                    self.assertTrue(snapshot["guard_ipv4"] and snapshot["guard_ipv6"])
+                    self.assertEqual(snapshot["failover_events"], [event])
 
     def test_route_change_after_probe_retains_probe_details(self):
         self.ctx.route.side_effect = [self.route, {"gateway": "192.0.2.2", "interface": "en1"}]
@@ -394,6 +432,10 @@ class TrafficTest(unittest.TestCase):
                     self.assertIn(f"actual DNS={expected}", str(raised.exception))
         with patch("hil.context.run", side_effect=(tcp_timeout, dns_timeout)):
             self.ctx.traffic(blocked=True)
+        dns_ok = SimpleNamespace(returncode=0, stdout="192.0.2.8\n", stderr="")
+        with patch("hil.context.run", side_effect=(tcp, dns_ok)):
+            self.ctx.traffic()
+        self.ctx.xl.assert_not_called()
 
     def test_low_latency_respects_saved_value_and_stopped_gateway(self):
         self.ctx.settings = {"low_latency": True}

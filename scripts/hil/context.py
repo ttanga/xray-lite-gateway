@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime, timezone
 import ipaddress
 import json
 import re
@@ -459,6 +460,29 @@ class Context:
             ctx.traffic_failure(phase, protocol, "wrong test route", route, details, error)
         return route
 
+    def report_egress_failure(ctx, phase):
+        snapshot = {"scenario": ctx.scenario, "phase": phase, "at": datetime.now(timezone.utc).isoformat()}
+        try:
+            status = ctx.xl("status")
+            # Keep the snapshot limited to state and health metadata. Raw status
+            # can include endpoint details or free-form error messages.
+            keys = ("state", "desired_running", "xray_pid", "stored_profile", "active_profile",
+                    "running_profile", "active_chain", "running_chain", "selection_pending", "switching",
+                    "profile_health", "profile_checked", "profile_probe_kinds", "active_probe_failures",
+                    "guard_ipv4", "guard_ipv6", "listener_guard", "capture", "policy_routing", "listeners")
+            snapshot.update({key: status[key] for key in keys if key in status})
+            chains = status.get("chains") or {}
+            snapshot["chain_members"] = {name: chains[name] for name in
+                                         (status.get("active_chain"), status.get("running_chain")) if name in chains}
+            event_keys = ("time", "chain", "profile", "reason", "prepared_at")
+            snapshot["failover_events"] = [
+                {key: event[key] for key in event_keys if key in event}
+                for event in status.get("failover_events") or ()
+            ]
+        except Exception as error:
+            snapshot["status_error"] = type(error).__name__
+        print("HIL_EGRESS_DIAGNOSTICS", json.dumps(snapshot), file=sys.stderr, flush=True)
+
     def traffic(ctx, blocked=False, *, phase="recovered", expected_egress=None):
         if blocked:
             phase = "blocked"
@@ -483,6 +507,8 @@ class Context:
             details.update({"exit": result.returncode, "elapsed": f"{time.monotonic() - start:.3f}s"})
             reason = interpret(result, blocked, details)
             route = ctx.verify_probe_route(phase, protocol, details)
+            if reason == "wrong egress IP":
+                ctx.report_egress_failure(phase)
             if reason:
                 ctx.traffic_failure(phase, protocol, reason, route, details)
             egress = details["actual egress IP"]
