@@ -120,8 +120,6 @@ def main():
             needs_chain = getattr(t, "NEEDS_VPN_CHAIN", False)
             if t.NEEDS_ROUTE or needs_chain:
                 ctx.prepare_test_route(start=t.NEEDS_ROUTE)
-            else:
-                ctx.refresh_environment()
             if needs_chain and not getattr(t, "VPN_SWITCHING", False):
                 ctx.prepare_vpn_chain()
             if t.NEEDS_ROUTE and t.NAME != "baseline":

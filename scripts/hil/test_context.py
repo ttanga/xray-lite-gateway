@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hil.context import Context, LAN_CHANGE_REJECTED
+from hil.vpn_chain import Endpoint, VpnChain
 
 
 class EnvironmentTest(unittest.TestCase):
@@ -141,8 +142,9 @@ class EnvironmentTest(unittest.TestCase):
             self.assertEqual(self.settings["lan"]["source"], self.local + "/32")
             self.assertTrue(self.guarded)
             self.assertEqual(sum(event == ("cleanup", None) for event in self.events), 1)
+            self.assertEqual(self.events.count(("discover", self.local)), 1)
 
-        for selection in (("full",), ("--group", "quick"), ("--only", "api_auth")):
+        for selection in (("full",), ("--group", "quick"), ("--only", "baseline"), ("--only", "api_auth")):
             with self.subTest(selection=selection):
                 self.setUp()
                 result, seen, errors = self.run_main(*selection, scenario=scenario)
@@ -152,8 +154,30 @@ class EnvironmentTest(unittest.TestCase):
                     ("discover", self.local), ("delete", self.lan["address"]),
                     ("cleanup", None), ("configure", None), ("start", None),
                 ])
-                self.assertEqual(self.events.count(("discover", self.local)), 2 + seen.call_count)
+                # The second observation verifies the restored route still points to the protected Pixel.
+                self.assertEqual(self.events[-2:], [("discover", self.local), ("add", self.lan["address"])])
+                self.assertEqual(self.events.count(("discover", self.local)), 2)
                 self.assert_restored()
+
+    def test_vpn_preflight_reuses_initial_discovery(self):
+        primary = Endpoint("primary", "192.0.2.2", 443, "192.0.2.8")
+        backup = Endpoint("backup", "192.0.2.3", 443, "192.0.2.9")
+        chain = VpnChain("10.0.0.99", "en9", primary, backup)
+        args = SimpleNamespace(serial="offline-test", egress=primary.egress, dns="192.0.2.1",
+                               vpn_chain=chain, legacy_vpn_chain=False)
+        ctx = self.context(args)
+        with ExitStack() as stack, redirect_stdout(io.StringIO()):
+            self.mock_commands(stack)
+            stack.enter_context(patch.object(VpnChain, "verify_device"))
+            stack.enter_context(patch.object(VpnChain, "verify_controller"))
+            stack.enter_context(patch("hil.vpn_chain.VPNFirewall.verify_absent"))
+            ctx.discover()
+            ctx.prepare_test_route(start=False)
+            self.assertEqual(self.events.count(("discover", self.local)), 1)
+            self.assertEqual((args.vpn_chain.pixel_next_hop, args.vpn_chain.client_interface),
+                             (self.lan["address"], self.iface))
+            ctx.close()
+        self.assert_restored()
 
     def assert_restored(self):
         self.assertEqual(self.settings, self.original)
@@ -195,6 +219,7 @@ class EnvironmentTest(unittest.TestCase):
                 self.assertEqual(result, 0, errors)
                 self.assertEqual([name for name, _ in self.events if name != "discover"],
                                  ["configure"] if error else [])
+                self.assertEqual(self.events.count(("discover", self.local)), 1)
                 self.assert_restored()
 
     def test_refresh_rediscovers_subnet_upstream_interfaces_and_addresses(self):
@@ -218,6 +243,7 @@ class EnvironmentTest(unittest.TestCase):
             self.assertEqual(self.host_route, (self.lan["address"], self.iface))
             self.assertEqual(self.settings["lan"]["source"], "10.0.1.7/32")
             self.assertIn(("delete", "10.0.0.49"), self.events)
+            self.assertEqual([ip for name, ip in self.events if name == "discover"], ["10.0.0.50", "10.0.1.7"])
             ctx.close()
             self.assertIsNone(self.host_route)
 
@@ -235,14 +261,30 @@ class EnvironmentTest(unittest.TestCase):
         def scenario(ctx):
             self.lan = {**self.lan, "address": "10.0.0.51"}
             self.plan = self.lan
-            ctx.refresh_route()
+            before = self.events.copy()
+            try:
+                ctx.refresh_route(ctx.xl("status"))
+            finally:
+                self.assertEqual(self.events, before)
 
         result, _, errors = self.run_main("--only", "baseline", scenario=scenario)
         self.assertEqual(result, 1, errors)
+        self.assertIn("STOP baseline INVALID: Gateway does not match the discovered LAN", errors)
         self.assertIn("original host route no longer points to the protected Pixel", errors)
         self.assertEqual(self.settings, self.original)
         self.assertTrue(self.desired and self.guarded)
         self.assertIsNone(self.host_route)
+
+    def test_missing_route_fails_next_scenario_without_repair(self):
+        def drop_route(_ctx):
+            self.host_route = None
+
+        result, seen, errors = self.run_main("--only", "baseline,kill_switch", scenario=drop_route)
+        self.assertEqual(result, 1, errors)
+        self.assertIn("STOP kill_switch kill_switch/baseline route: wrong test route", errors)
+        seen.assert_called_once()
+        self.assertEqual(self.events.count(("add", self.lan["address"])), 2)  # Setup and rollback only.
+        self.assert_restored()
 
 
 class RestoreIntentTest(unittest.TestCase):

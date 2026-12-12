@@ -61,6 +61,7 @@ class Context:
         ctx.base = "/data/adb/xray-lite/product/bin/"
         ctx.target = "1.1.1.1"
         ctx.owned = False
+        ctx.route_prepared = False
         ctx.hop = ctx.iface = ""
         ctx.default = None
         ctx.original_intent = None
@@ -182,6 +183,8 @@ class Context:
                 ctx.detach_test_route({(ctx.hop, ctx.iface)})
             ctx.default, ctx.local, ctx.observed_lan = default, local, observed
             ctx.hop, ctx.iface = hop, iface
+            # Startup and explicit network recovery can require a new host route.
+            ctx.route_prepared = False
             # A rejected live LAN edit leaves a sticky error even when the saved plan works.
             if new_settings != settings or rejected:
                 current = ctx.xl("configure", json.dumps(new_settings))
@@ -602,11 +605,13 @@ class Context:
         require(ctx.xl("status")["settings"]["autostart"] == enabled, "FAIL: autostart setting")
 
     def refresh_route(ctx, status=None, *, phase="recovered", start=True):
-        s = ctx.refresh_environment(status)
+        s = ctx.xl("status") if status is None else status
+        require(s["settings"]["lan"] == ctx.settings["lan"], "INVALID: Gateway LAN settings changed during HIL")
         if phase == "baseline" and not s["desired_running"] and start:
             ctx.xl("start")
             s = ctx.ready()
-        if phase == "baseline" and not s["desired_running"] and not (s["guard_ipv4"] and s["guard_ipv6"]):
+        if (phase == "baseline" and not ctx.route_prepared and not s["desired_running"]
+                and not (s["guard_ipv4"] and s["guard_ipv6"])):
             s = ctx.restore_stopped_guards()
         if phase == "blocked" or (phase == "baseline" and not s["desired_running"]):
             require(not s["desired_running"] and not s["xray_pid"]
@@ -618,12 +623,19 @@ class Context:
                 lan = current.get("lan") or {}
                 return (current["state"] == "running" and current["guard_ipv4"] and current["guard_ipv6"]
                         and all(lan.get(key) == value for key, value in ctx.observed_lan.items()))
-            if not ready_on_lan(s):
+            if not ctx.route_prepared and not ready_on_lan(s):
                 def current_on_lan():
                     current = ctx.xl("status")
                     return current if ready_on_lan(current) else None
                 s = ctx.wait_for(current_on_lan, 60, "Gateway on the observed LAN")
-        ctx.prepare(phase)
+            require(ready_on_lan(s),
+                    f"INVALID: Gateway does not match the discovered LAN {ctx.observed_lan}; "
+                    f"state={s['state']}, LAN={s.get('lan')}")
+        if ctx.route_prepared:
+            ctx.verify_probe_route(phase, "route")
+        else:
+            ctx.prepare(phase)
+            ctx.route_prepared = True
         return s
 
     def boot(ctx):
