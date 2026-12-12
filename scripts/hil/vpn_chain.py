@@ -57,9 +57,11 @@ class VpnChain:
         require(primary.profile != backup.profile, "primary and backup profiles must differ")
         require((primary.ip, primary.port) != (backup.ip, backup.port), "VPN profiles share one IP:port")
         require(primary.egress != backup.egress, "primary and backup egress IPs must differ")
-        iface = data["client_interface"]
-        require(isinstance(iface, str) and re.fullmatch(r"[A-Za-z0-9]+", iface), "invalid macOS interface")
-        return cls(str(ipaddress.IPv4Address(data["pixel_next_hop"])), iface, primary, backup)
+        iface = data.get("client_interface", "")
+        require(isinstance(iface, str) and (not iface or re.fullmatch(r"[A-Za-z0-9]+", iface)),
+                "invalid macOS interface")
+        hop = data.get("pixel_next_hop", "")
+        return cls(str(ipaddress.IPv4Address(hop)) if hop else "", iface, primary, backup)
 
     def verify_device(self, ctx):
         verify_usb(ctx.a.serial)
@@ -100,7 +102,7 @@ class VpnChain:
             require(self.pixel_next_hop in re.findall(r"\binet ([0-9.]+)/", addresses),
                     "INVALID: configured next hop is missing from Pixel")
 
-    def preflight(self, ctx, status):
+    def verify_controller(self, status):
         require(status.get("hil_profile_ops") and "profile_ports" in status and "active_probe_failures" in status,
                 "INVALID: Controller lacks VPN chain HIL profile operations or diagnostics")
         require(all(endpoint.profile in status["profiles"] for endpoint in (self.primary, self.backup)),
@@ -109,8 +111,11 @@ class VpnChain:
                 "INVALID: Controller needs space for two test profiles and one test chain")
         require(not status["desired_running"] or not status["selection_pending"],
                 "INVALID: apply the saved Gateway selection before HIL")
+
+    def preflight(self, ctx, status):
+        self.verify_controller(status)
         self.verify_route(ctx, status)
-        ctx.validate_source(self.client_interface)
+        ctx.validate_source()
         VPNFirewall(ctx).verify_absent()
 
     def temporary(self, name):

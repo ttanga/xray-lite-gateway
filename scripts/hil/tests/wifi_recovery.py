@@ -17,5 +17,6 @@ def run_test(ctx):
         ctx.guards()
     finally:
         ctx.root("svc wifi enable")
+    ctx.refresh_environment(recovery=True)
     ctx.refresh_route(ctx.ready(verify_low_latency=True))
     ctx.traffic()

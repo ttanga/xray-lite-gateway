@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from dataclasses import replace
 import ipaddress
 import json
 import re
@@ -9,6 +10,7 @@ import sys
 import time
 
 _interrupts_deferred = False
+LAN_CHANGE_REJECTED = "remove the client route and use cleanup before changing LAN settings"
 
 def require(ok, msg):
     if not ok:
@@ -62,6 +64,8 @@ class Context:
         ctx.hop = ctx.iface = ""
         ctx.default = None
         ctx.original_intent = None
+        ctx.original_lan = ctx.original_route = None
+        ctx.original_guards = ctx.lan_cleanup = False
         ctx.scenario = "environment"
         ctx.vpn_chain = ctx.vpn_session = None
         ctx.vpn_fault = None
@@ -71,11 +75,33 @@ class Context:
         fields = dict(re.findall(r"^\s*(\w+):\s*(.+)$", out, re.M))
         return fields.get("gateway"), fields.get("interface")
 
-    def validate_source(ctx, iface=None):
-        ctx.local = run("ipconfig", "getifaddr", iface or ctx.iface).stdout.strip()
+    def validate_source(ctx):
         lan = ctx.settings["lan"]
         for address, key in ((ctx.local, "source"), (ctx.target, "destination")):
             require(ipaddress.ip_address(address) in ipaddress.ip_network(lan.get(key) or "0.0.0.0/0", strict=False), "INVALID: address outside " + key)
+
+    def observe_network(ctx):
+        gateway, iface = ctx.default_route()
+        require(ipv4_or_none(gateway) and iface, "INVALID: no Mac IPv4 default route")
+        local = ipaddress.IPv4Address(run("ipconfig", "getifaddr", iface).stdout.strip())
+        peer = ctx.root(f"ip -4 route get {local}").partition("\n")[0]
+        device = re.search(r"\bdev ([\w.-]+)(?:\s|$)", peer, re.ASCII)
+        source = re.search(r"\bsrc ([0-9.]+)\b", peer)
+        require(device and source and "via" not in peer.split(), "INVALID: Mac is not on-link from Pixel")
+        device, hop = device[1], ipaddress.IPv4Address(source[1])
+        upstreams = set(re.findall(r"^default via ([0-9.]+) dev " + re.escape(device) + r"(?:\s|$)",
+                                  ctx.root("ip -4 route show table all"), re.M))
+        require(len(upstreams) == 1, "INVALID: expected one IPv4 upstream on Pixel LAN")
+        upstream = ipaddress.IPv4Address(upstreams.pop())
+        addresses = ctx.root("ip -4 -o addr show dev " + shlex.quote(device))
+        subnets = {ipaddress.IPv4Interface(cidr).network for cidr in
+                   re.findall(r"\binet (" + re.escape(str(hop)) + r"/\d+)\b", addresses)}
+        subnets = {net for net in subnets if local in net and upstream in net}
+        require(len(subnets) == 1 and gateway != str(hop) and local not in (hop, upstream) and hop != upstream,
+                "INVALID: no shared IPv4 LAN with an on-link upstream")
+        return (gateway, iface), str(local), {
+            "interface": device, "address": str(hop), "subnet": str(subnets.pop()), "upstream": str(upstream),
+        }
 
     def discover(ctx):
         require(sys.platform == "darwin", "INVALID: host adapter not implemented for " + sys.platform)
@@ -87,20 +113,93 @@ class Context:
         if chain:
             chain.verify_device(ctx)
         s = ctx.xl("status")
-        require(not s["desired_running"] or s["state"] == "running", "INVALID: Gateway with Desired Start is not ready")
         ctx.settings = s["settings"]
         ctx.version = s["gateway_version"]
-        ctx.default = ctx.default_route()
         if chain:
-            chain.preflight(ctx, s)
+            from hil.vpn_chain import VPNFirewall
+            chain.verify_controller(s)
+            VPNFirewall(ctx).verify_absent()
         require(sp.run(["sudo", "-v"]).returncode == 0, "INVALID: sudo")
+        current = ctx.refresh_environment(s, disable_autostart=True)
+        if chain:
+            chain = ctx.a.vpn_chain
+            status = ctx.intent_status(ctx.prepare_test_route(current, start=False))
+            chain.preflight(ctx, status)
         if chain and getattr(ctx.a, "legacy_vpn_chain", True):
             from hil.vpn_session import VPNSession
             with defer_interrupts():
-                ctx.vpn_session = VPNSession.begin(ctx, chain, s)
+                ctx.vpn_session = VPNSession.begin(ctx, chain, status)
                 ctx.vpn_fault = ctx.vpn_session.firewall
-        ctx.original_intent = s["desired_running"], s["settings"]["autostart"]
-        ctx.configure_autostart(False)
+        print("Controller", ctx.version, "Pixel", ctx.hop, "Host", ctx.local, "Default", ctx.default,
+              "LAN", ctx.observed_lan, flush=True)
+
+    def intent_status(ctx, status):
+        desired, autostart = ctx.original_intent
+        return {**status, "desired_running": desired,
+                "settings": {**status["settings"], "autostart": autostart}}
+
+    def network_when_available(ctx):
+        try:
+            return ctx.observe_network()
+        except (RuntimeError, ValueError, OSError, sp.TimeoutExpired):
+            return None
+
+    def refresh_environment(ctx, status=None, *, disable_autostart=False, recovery=False):
+        if recovery:
+            default, local, observed = ctx.wait_for(ctx.network_when_available, 60, "Mac and Pixel IPv4 LAN")
+        else:
+            default, local, observed = ctx.observe_network()
+        if status is None:
+            status = ctx.xl("status")
+        hop, iface = observed["address"], default[1]
+        settings = status["settings"]
+        lan = settings["lan"].copy()
+        saved = status.get("lan") or {}
+        device = lan["interface"] or saved.get("interface")
+        if (device and device != observed["interface"]) or (
+                not device and not observed["interface"].startswith("wlan")):
+            lan["interface"] = observed["interface"]
+        subnet = ipaddress.IPv4Network(observed["subnet"])
+        if lan["source"]:
+            source = ipaddress.IPv4Network(lan["source"])
+            if not source.subnet_of(subnet) or ipaddress.IPv4Address(local) not in source:
+                lan["source"] = local + "/32"
+        if lan["destination"] and ipaddress.IPv4Address(ctx.target) not in ipaddress.IPv4Network(lan["destination"]):
+            lan["destination"] = ctx.target + "/32"
+        new_settings = {**settings, "lan": lan, "autostart": settings["autostart"] and not disable_autostart}
+        changed = lan != settings["lan"]
+        rejected = status.get("last_error") == LAN_CHANGE_REJECTED
+        if disable_autostart:
+            require(changed or rejected or not status["desired_running"] or status["state"] == "running",
+                    "INVALID: Gateway with Desired Start is not ready")
+            ctx.original_intent = status["desired_running"], settings["autostart"]
+            ctx.original_lan = settings["lan"].copy()
+            ctx.original_guards = status["guard_ipv4"] or status["guard_ipv6"]
+        with defer_interrupts():
+            if changed:
+                ctx.cleanup_lan({(ctx.hop, ctx.iface), (hop, iface), (saved.get("address"), iface)})
+            elif ctx.hop and (ctx.hop, ctx.iface) != (hop, iface):
+                ctx.detach_test_route({(ctx.hop, ctx.iface)})
+            ctx.default, ctx.local, ctx.observed_lan = default, local, observed
+            ctx.hop, ctx.iface = hop, iface
+            # A rejected live LAN edit leaves a sticky error even when the saved plan works.
+            if new_settings != settings or rejected:
+                current = ctx.xl("configure", json.dumps(new_settings))
+                require(current["settings"] == new_settings, "FAIL: test settings readback mismatch")
+            else:
+                current = status
+        if changed and status["desired_running"]:
+            ctx.xl("start")
+            current = ctx.ready()
+        elif changed and (recovery or status["guard_ipv4"] or status["guard_ipv6"]):
+            current = ctx.restore_stopped_guards()
+        ctx.settings = {**ctx.settings, "lan": current["settings"]["lan"]}
+        ctx.validate_source()
+        for owner, name in ((ctx.a, "vpn_chain"), (ctx, "vpn_chain")):
+            chain = getattr(owner, name, None)
+            if chain and (chain.pixel_next_hop, chain.client_interface) != (hop, iface):
+                setattr(owner, name, replace(chain, pixel_next_hop=hop, client_interface=iface))
+        return current
 
     def prepare_vpn_chain(ctx):
         ctx.vpn_session.prepare(ctx.a.vpn_chain)
@@ -117,9 +216,7 @@ class Context:
             # Discover disabled Autostart before the first scenario if there
             # was no legacy session. Preserve the intent from before Discover.
             if ctx.original_intent is not None:
-                desired, autostart = ctx.original_intent
-                status = {**status, "desired_running": desired,
-                          "settings": {**status["settings"], "autostart": autostart}}
+                status = ctx.intent_status(status)
             source.preflight(ctx, status)
             session = VPNSession.begin(ctx, source, status, switching=True)
             ctx.vpn_session, ctx.vpn_fault = session, session.firewall
@@ -132,30 +229,52 @@ class Context:
                 session.close()
                 ctx.vpn_session = ctx.vpn_fault = None
 
-    def prepare_test_route(ctx):
-        if not ctx.hop:
-            s = ctx.xl("status")
-            if not s["desired_running"]:
-                ctx.xl("start")
-                s = ctx.ready()
-            ctx.refresh_route(s, phase="baseline")
-            print("Controller", ctx.version, "Pixel", ctx.hop, "Host", ctx.local, "Default", ctx.default, flush=True)
-        else:
-            ctx.prepare()
+    def prepare_test_route(ctx, status=None, *, start=True):
+        return ctx.refresh_route(status, phase="baseline", start=start)
 
     def close(ctx):
         errors = []
-        actions = [ctx.restore_intent, ctx.close_routes]
+        actions = []
         if ctx.vpn_session:
-            actions[0] = ctx.vpn_session.close
+            actions.append(ctx.vpn_session.close)
         elif ctx.vpn_fault:
-            actions.insert(0, ctx.vpn_fault.close)
+            actions.append(ctx.vpn_fault.close)
+        if ctx.lan_cleanup:
+            actions.append(ctx.restore_lan)
+        elif not ctx.vpn_session:
+            actions.append(ctx.restore_intent)
+        actions.append(ctx.close_routes)
         for action in actions:
             try:
                 action()
             except (Exception, KeyboardInterrupt) as e:
                 errors.append(str(e))
         require(not errors, "\n".join(errors))
+
+    def restore_stopped_guards(ctx):
+        # A newly launched Controller installs stopped guards without starting Xray.
+        ctx.xl("shutdown")
+        ctx.wait_for(lambda: not ctx.pid("xray-lite"), 30, "Controller shutdown")
+        s = ctx.xl("status")
+        require(not s["desired_running"] and not s["xray_pid"] and s["guard_ipv4"] and s["guard_ipv6"],
+                "RESTORE: stopped Gateway guards did not resume")
+        return s
+
+    def restore_lan(ctx):
+        ctx.wait_android()
+        status = ctx.xl("status")
+        settings = status["settings"]
+        if settings["lan"] != ctx.original_lan:
+            saved = status.get("lan") or {}
+            ctx.cleanup_lan({(ctx.hop, ctx.iface), (saved.get("address"), ctx.iface)})
+            expected = {**settings, "lan": ctx.original_lan}
+            require(ctx.xl("configure", json.dumps(expected))["settings"] == expected,
+                    "RESTORE: LAN settings readback mismatch")
+        ctx.restore_intent(wait=False)
+        if not ctx.original_intent[0] and ctx.original_guards:
+            s = ctx.xl("status")
+            if not (s["guard_ipv4"] and s["guard_ipv6"]):
+                ctx.restore_stopped_guards()
 
     def wait_android(ctx):
         run(*ctx.adb, "wait-for-device", timeout=60)
@@ -199,11 +318,53 @@ class Context:
 
     def close_routes(ctx):
         if ctx.owned:
-            ctx.verify()
-            run("sudo", "-n", "route", "-n", "delete", "-inet", "-host", ctx.target, ctx.hop)
-            ctx.owned = False
+            ctx.detach_test_route({(ctx.hop, ctx.iface)})
+        if ctx.original_route:
+            hop, iface = ctx.original_route
+            route = ctx.route()
+            if not (ctx.is_test_host_route(route) and (route["gateway"], route["interface"]) == (hop, iface)):
+                s = ctx.xl("status")
+                default, _, lan = ctx.observe_network()
+                require(s["settings"]["lan"] == ctx.original_lan and s["guard_ipv4"] and s["guard_ipv6"]
+                        and (s.get("lan") or {}).get("interface") == lan["interface"]
+                        and (lan["address"], default[1]) == (hop, iface),
+                        "RESTORE: original host route no longer points to the protected Pixel")
+                ctx.hop, ctx.iface = hop, iface
+                ctx.prepare("restore")
+                route = ctx.route()
+                require(ctx.is_test_host_route(route) and (route["gateway"], route["interface"]) == (hop, iface),
+                        "RESTORE: original host route readback mismatch")
+                ctx.owned = False
         if ctx.default is not None:
             require(ctx.default_route() == ctx.default, "INVALID: default route changed")
+
+    def is_test_host_route(ctx, route):
+        flags = set(re.findall(r"[A-Z]+", route.get("flags", "")))
+        return (route.get("destination") == ctx.target and {"HOST", "GATEWAY", "STATIC"} <= flags
+                and not flags.intersection({"IFSCOPE", "WASCLONED", "REJECT", "BLACKHOLE"}))
+
+    def cleanup_lan(ctx, peers):
+        require(ctx.default_route()[0] not in {hop for hop, _ in peers},
+                "INVALID: Mac default route uses Pixel")
+        ctx.detach_test_route(peers)
+        ctx.lan_cleanup = True
+        ctx.xl("cleanup")
+
+    def detach_test_route(ctx, peers):
+        peers = {(hop, iface) for hop, iface in peers if hop}
+        route = ctx.route()
+        peer = route.get("gateway"), route.get("interface")
+        hops = {hop for hop, _ in peers}
+        if peer[0] not in hops:
+            ctx.owned = False
+            return
+        require(peer in peers and ctx.is_test_host_route(route), "INVALID: cannot safely detach test host route")
+        if not ctx.owned:
+            require(ctx.original_route in (None, peer), "INVALID: pre-existing test host route changed")
+            ctx.original_route = peer
+        run("sudo", "-n", "route", "-n", "delete", "-inet", "-host", ctx.target, peer[0])
+        ctx.owned = False
+        require(ctx.route().get("gateway") not in hops, "INVALID: client route still uses Pixel")
 
     def root(ctx, cmd, data=None, *, isolate=False):
         return run(*ctx.adb, "shell", "-T", "su -c " + shlex.quote(cmd), data=data, isolate=isolate).stdout.strip()
@@ -222,11 +383,6 @@ class Context:
         out = run("route", "-n", "get", "-inet", *extra, ctx.target).stdout
         return dict(re.findall(r"^\s*(\w+):\s*(.+)$", out, re.M))
 
-    def verify(ctx):
-        r = ctx.route()
-        require(r.get("gateway") == ctx.hop and r.get("interface") == ctx.iface,
-                "INVALID: wrong next hop: " + str(r))
-
     def probe_route(ctx):
         try:
             return ctx.route(), None
@@ -241,8 +397,17 @@ class Context:
             flags = r.get("flags", "")
             if "HOST" in flags and not ("WASCLONED" in flags and "IFSCOPE" in flags):
                 ctx.traffic_failure(phase, "route", "wrong test route", r, error="foreign host route")
-            result = run("sudo", "-n", "route", "-n", "add", "-inet", "-host", ctx.target, ctx.hop, check=False)
-            ctx.owned = ctx.owned or result.returncode == 0
+            try:
+                with defer_interrupts():
+                    result = run("sudo", "-n", "route", "-n", "add", "-inet", "-host", ctx.target, ctx.hop, check=False)
+                    ctx.owned = ctx.owned or result.returncode == 0
+            except (KeyboardInterrupt, sp.TimeoutExpired):
+                # The route command may have applied the change before it stopped.
+                route, _ = ctx.probe_route()
+                if (ctx.is_test_host_route(route) and route["gateway"] == ctx.hop
+                        and route["interface"] == ctx.iface):
+                    ctx.owned = True
+                raise
             r, error = ctx.probe_route()
             if error:
                 ctx.traffic_failure(phase, "route", "wrong test route", r, error=error)
@@ -436,26 +601,30 @@ class Context:
         ctx.xl("configure", json.dumps(settings))
         require(ctx.xl("status")["settings"]["autostart"] == enabled, "FAIL: autostart setting")
 
-    def refresh_route(ctx, status=None, *, phase="recovered"):
-        if status is None:
-            status = ctx.xl("status")
-        new = str(ipaddress.IPv4Address(status["lan"]["address"]))
-        if not ctx.hop:
-            ctx.hop = new
-            route, error = ctx.probe_route()
-            ctx.iface = route.get("interface", "")
-            if error or not ctx.iface:
-                ctx.traffic_failure(phase, "route", "wrong test route", route, error=error or "no interface")
-        elif new != ctx.hop:
-            route = ctx.verify_probe_route(phase, "route")
-            if not ctx.owned:
-                ctx.traffic_failure(phase, "route", "wrong test route", route,
-                                    error=f"Pixel address changed to {new}; existing route is not owned by runner")
-            run("sudo", "-n", "route", "-n", "delete", "-inet", "-host", ctx.target, ctx.hop)
-            ctx.owned = False
-            ctx.hop = new
-        ctx.validate_source()
+    def refresh_route(ctx, status=None, *, phase="recovered", start=True):
+        s = ctx.refresh_environment(status)
+        if phase == "baseline" and not s["desired_running"] and start:
+            ctx.xl("start")
+            s = ctx.ready()
+        if phase == "baseline" and not s["desired_running"] and not (s["guard_ipv4"] and s["guard_ipv6"]):
+            s = ctx.restore_stopped_guards()
+        if phase == "blocked" or (phase == "baseline" and not s["desired_running"]):
+            require(not s["desired_running"] and not s["xray_pid"]
+                    and s["guard_ipv4"] and s["guard_ipv6"]
+                    and (s.get("lan") or {}).get("interface") == ctx.observed_lan["interface"],
+                    "INVALID: stopped Gateway lacks guards on the observed LAN")
+        else:
+            def ready_on_lan(current):
+                lan = current.get("lan") or {}
+                return (current["state"] == "running" and current["guard_ipv4"] and current["guard_ipv6"]
+                        and all(lan.get(key) == value for key, value in ctx.observed_lan.items()))
+            if not ready_on_lan(s):
+                def current_on_lan():
+                    current = ctx.xl("status")
+                    return current if ready_on_lan(current) else None
+                s = ctx.wait_for(current_on_lan, 60, "Gateway on the observed LAN")
         ctx.prepare(phase)
+        return s
 
     def boot(ctx):
         old = ctx.root("cat /proc/sys/kernel/random/boot_id")

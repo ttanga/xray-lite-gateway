@@ -16,6 +16,9 @@ def run_test(ctx):
     ctx.wait_for(lambda: bool(ctx.pid("xray-lite")), 90, "boot stopped controller")
     time.sleep(35)
     require(ctx.pid("xray-lite") and not ctx.pid("xray"), "FAIL: unexpected processes after stopped boot")
+    before = ctx.xl("status")
+    require(not before["desired_running"] and before["settings"]["autostart"], "FAIL: stopped boot settings lost")
+    ctx.refresh_environment(recovery=True)
     ctx.guards()
     require("XLG2_CAPTURE" not in ctx.root("iptables -t mangle -S"), "FAIL: capture rules after stopped boot")
     require("lookup 27222" not in ctx.root("ip -4 rule show") and

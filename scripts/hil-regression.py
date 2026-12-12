@@ -117,12 +117,15 @@ def main():
             start = time.monotonic()
             ctx.scenario = stage
             print("START", stage, flush=True)
-            if getattr(t, "NEEDS_VPN_CHAIN", False) and not getattr(t, "VPN_SWITCHING", False):
+            needs_chain = getattr(t, "NEEDS_VPN_CHAIN", False)
+            if t.NEEDS_ROUTE or needs_chain:
+                ctx.prepare_test_route(start=t.NEEDS_ROUTE)
+            else:
+                ctx.refresh_environment()
+            if needs_chain and not getattr(t, "VPN_SWITCHING", False):
                 ctx.prepare_vpn_chain()
-            if t.NEEDS_ROUTE:
-                ctx.prepare_test_route()
-                if t.NAME != "baseline":
-                    ctx.traffic(phase="baseline")
+            if t.NEEDS_ROUTE and t.NAME != "baseline":
+                ctx.traffic(phase="baseline")
             t.run_test(ctx)
             print("PASS", stage, f"{time.monotonic()-start:.1f}s", flush=True)
             passed += 1

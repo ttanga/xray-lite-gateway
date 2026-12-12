@@ -1,9 +1,248 @@
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from copy import deepcopy
+import importlib
+import importlib.util
+import io
 import json
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from hil.context import Context
+from hil.context import Context, LAN_CHANGE_REJECTED
+
+
+class EnvironmentTest(unittest.TestCase):
+    def setUp(self):
+        self.local, self.iface, self.gateway = "10.0.0.50", "en0", "10.0.0.138"
+        self.lan = {"interface": "wlan0", "address": "10.0.0.49", "subnet": "10.0.0.0/24",
+                    "upstream": self.gateway}
+        self.original = {"schema": 1, "autostart": True, "low_latency": True,
+                         "lan": {"interface": "wlan0", "source": "10.0.0.43/32",
+                                 "destination": "1.1.1.1/32", "port": 15080}}
+        self.settings = deepcopy(self.original)
+        self.desired = self.guarded = True
+        self.error = LAN_CHANGE_REJECTED
+        self.plan = self.lan
+        self.host_route = self.lan["address"], self.iface
+        self.events = []
+        self.after_configure = self.after_add = None
+
+    def context(self, args):
+        ctx = Context(args)
+        ctx.xl = self.xl
+        ctx.root = self.root
+        ctx.traffic = Mock()
+        ctx.pid = Mock(return_value="")
+        return ctx
+
+    def run_command(self, *cmd, **kwargs):
+        if cmd[0] == "adb":
+            return SimpleNamespace(returncode=0, stdout="device" if cmd[-1] == "get-state" else "1")
+        if cmd == ("ipconfig", "getifaddr", self.iface):
+            self.events.append(("discover", self.local))
+            return SimpleNamespace(stdout=self.local)
+        if cmd[:4] == ("route", "-n", "get", "-inet"):
+            route = f"gateway: {self.gateway}\ninterface: {self.iface}\n"
+            if cmd[-1] == "1.1.1.1" and self.host_route:
+                hop, iface = self.host_route
+                route = f"destination: 1.1.1.1\ngateway: {hop}\ninterface: {iface}\nflags: <UP,GATEWAY,HOST,STATIC>\n"
+            return SimpleNamespace(stdout=route)
+        if cmd[:4] == ("sudo", "-n", "route", "-n"):
+            action, hop = cmd[4], cmd[-1]
+            self.events.append((action, hop))
+            if action == "delete":
+                self.assertEqual(self.host_route[0], hop)
+                self.host_route = None
+            elif action == "add":
+                self.assertIsNone(self.host_route)
+                self.assertTrue(self.guarded)
+                self.host_route = hop, self.iface
+                if self.after_add:
+                    notify, self.after_add = self.after_add, None
+                    notify()
+            return SimpleNamespace(returncode=0, stderr="")
+        self.fail(f"unexpected command {cmd}")
+
+    def root(self, cmd):
+        if cmd == "ip -4 route get " + self.local:
+            return f"{self.local} dev {self.lan['interface']} src {self.lan['address']} uid 0\n    cache"
+        if cmd == "ip -4 route show table all":
+            return f"default via {self.lan['upstream']} dev {self.lan['interface']} table wlan\n"
+        if cmd == "ip -4 -o addr show dev " + self.lan["interface"]:
+            return f"24: {self.lan['interface']} inet {self.lan['address']}/{self.lan['subnet'].split('/')[1]} scope global"
+        self.fail(f"unexpected Android command {cmd}")
+
+    def xl(self, command, data=None):
+        if command != "status":
+            self.events.append((command, None))
+        if command == "configure":
+            updated = json.loads(data)
+            if updated["lan"] != self.settings["lan"]:
+                self.assertFalse(self.guarded)
+            self.settings = updated
+            self.error = ""
+            if self.after_configure:
+                notify, self.after_configure = self.after_configure, None
+                notify()
+        if command == "cleanup":
+            self.assertIsNone(self.host_route)
+            self.desired = self.guarded = False
+            self.plan = None
+            self.error = ""
+        if command == "start":
+            self.desired = self.guarded = True
+            self.plan = self.lan
+        if command == "stop":
+            self.desired = False
+        if command == "shutdown":
+            self.assertFalse(self.desired)
+            self.guarded = True  # Relaunch on the next status read reinstalls the guards.
+            self.plan = self.lan
+        return {"desired_running": self.desired, "settings": deepcopy(self.settings), "lan": self.plan,
+                "state": "error" if self.error else "running" if self.desired else "stopped",
+                "last_error": self.error, "gateway_version": "offline-test", "xray_pid": int(self.desired),
+                "guard_ipv4": self.guarded, "guard_ipv6": self.guarded,
+                **dict.fromkeys(("capture", "policy_routing", "listener_guard", "listeners"), self.desired)}
+
+    def mock_commands(self, stack):
+        stack.enter_context(patch("hil.context.sys.platform", "darwin"))
+        stack.enter_context(patch("hil.context.run", side_effect=self.run_command))
+        stack.enter_context(patch("hil.context.sp.run", return_value=SimpleNamespace(returncode=0)))
+
+    def run_main(self, *selection, scenario=None):
+        script = Path(__file__).resolve().parents[1] / "hil-regression.py"
+        spec = importlib.util.spec_from_file_location("hil_regression", script)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        seen = Mock(side_effect=scenario)
+        with ExitStack() as stack:
+            config = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "hil.json"
+            argv = [str(script), "--config", str(config), "--egress", "192.0.2.8", *selection]
+            stack.enter_context(patch("sys.argv", argv))
+            stack.enter_context(patch.object(runner, "Context", side_effect=self.context))
+            for path in (script.parent / "hil/tests").glob("*.py"):
+                if not path.name.startswith("_"):
+                    module = importlib.import_module("hil.tests." + path.stem)
+                    if hasattr(module, "run_test"):
+                        stack.enter_context(patch.object(module, "run_test", seen))
+            self.mock_commands(stack)
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            errors = stack.enter_context(redirect_stderr(io.StringIO()))
+            return runner.main(), seen, errors.getvalue()
+
+    def test_full_group_and_isolated_use_same_initialization(self):
+        def scenario(ctx):
+            self.assertEqual(ctx.local, self.local)
+            self.assertEqual(ctx.observed_lan, self.lan)
+            self.assertEqual(self.settings["lan"]["source"], self.local + "/32")
+            self.assertTrue(self.guarded)
+            self.assertEqual(sum(event == ("cleanup", None) for event in self.events), 1)
+
+        for selection in (("full",), ("--group", "quick"), ("--only", "api_auth")):
+            with self.subTest(selection=selection):
+                self.setUp()
+                result, seen, errors = self.run_main(*selection, scenario=scenario)
+                self.assertEqual(result, 0, errors)
+                self.assertGreater(seen.call_count, 0)
+                self.assertEqual(self.events[:5], [
+                    ("discover", self.local), ("delete", self.lan["address"]),
+                    ("cleanup", None), ("configure", None), ("start", None),
+                ])
+                self.assertEqual(self.events.count(("discover", self.local)), 2 + seen.call_count)
+                self.assert_restored()
+
+    def assert_restored(self):
+        self.assertEqual(self.settings, self.original)
+        self.assertTrue(self.desired and self.guarded)
+        self.assertEqual(self.host_route, (self.lan["address"], self.iface))
+
+    def test_restores_lan_intent_and_route_after_failure_or_interrupt(self):
+        def fail(_=None):
+            raise RuntimeError("simulated failure")
+
+        def timeout():
+            raise subprocess.TimeoutExpired("route add", 1)
+
+        for interruption in (None, signal.SIGINT, signal.SIGTERM, "configure", "route"):
+            with self.subTest(interruption=interruption):
+                self.setUp()
+                if isinstance(interruption, signal.Signals):
+                    self.after_configure = lambda: signal.raise_signal(interruption)
+                elif interruption == "configure":
+                    self.after_configure = fail
+                elif interruption == "route":
+                    self.after_add = timeout
+                result, seen, errors = self.run_main("--only", "baseline", scenario=fail)
+                self.assertEqual(result, 1, errors)
+                self.assertIn(interruption.name if isinstance(interruption, signal.Signals)
+                              else "timed out" if interruption == "route" else "simulated failure", errors)
+                self.assertEqual(seen.call_count, int(interruption is None))
+                self.assert_restored()
+
+    def test_compatible_lan_needs_no_cleanup_or_restart(self):
+        for error in ("", LAN_CHANGE_REJECTED):
+            with self.subTest(error=error):
+                self.setUp()
+                self.original["autostart"] = False
+                self.original["lan"]["source"] = "10.0.0.0/24"
+                self.settings = deepcopy(self.original)
+                self.error = error
+                result, _, errors = self.run_main("--only", "baseline")
+                self.assertEqual(result, 0, errors)
+                self.assertEqual([name for name, _ in self.events if name != "discover"],
+                                 ["configure"] if error else [])
+                self.assert_restored()
+
+    def test_refresh_rediscovers_subnet_upstream_interfaces_and_addresses(self):
+        self.settings["lan"] = {**self.settings["lan"], "source": "", "interface": ""}
+        self.host_route = None
+        self.error = ""
+        ctx = self.context(SimpleNamespace(serial="offline-test", egress="192.0.2.8", dns="192.0.2.9"))
+        with ExitStack() as stack, redirect_stdout(io.StringIO()):
+            self.mock_commands(stack)
+            ctx.discover()
+            ctx.prepare_test_route()
+            self.local, self.iface, self.gateway = "10.0.1.7", "en5", "10.0.1.1"
+            self.lan = {"interface": "wlan1", "address": "10.0.1.4", "subnet": "10.0.1.0/24",
+                        "upstream": self.gateway}
+            self.settings["lan"]["source"] = "10.0.0.50/32"
+            self.error = "source must belong to the observed LAN subnet"
+            ctx.refresh_environment(recovery=True)
+            ctx.refresh_route()
+            self.assertEqual(ctx.observed_lan, self.lan)
+            self.assertEqual(ctx.default, (self.gateway, self.iface))
+            self.assertEqual(self.host_route, (self.lan["address"], self.iface))
+            self.assertEqual(self.settings["lan"]["source"], "10.0.1.7/32")
+            self.assertIn(("delete", "10.0.0.49"), self.events)
+            ctx.close()
+            self.assertIsNone(self.host_route)
+
+    def test_stopped_gateway_keeps_guards_and_restores_route_without_start(self):
+        self.desired = False
+        result, _, errors = self.run_main("--only", "api_auth")
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(self.settings, self.original)
+        self.assertFalse(self.desired)
+        self.assertTrue(self.guarded)
+        self.assertEqual(self.host_route, (self.lan["address"], self.iface))
+        self.assertNotIn(("start", None), self.events)
+
+    def test_original_route_stays_detached_if_pixel_address_no_longer_matches(self):
+        def scenario(ctx):
+            self.lan = {**self.lan, "address": "10.0.0.51"}
+            self.plan = self.lan
+            ctx.refresh_route()
+
+        result, _, errors = self.run_main("--only", "baseline", scenario=scenario)
+        self.assertEqual(result, 1, errors)
+        self.assertIn("original host route no longer points to the protected Pixel", errors)
+        self.assertEqual(self.settings, self.original)
+        self.assertTrue(self.desired and self.guarded)
+        self.assertIsNone(self.host_route)
 
 
 class RestoreIntentTest(unittest.TestCase):

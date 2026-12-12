@@ -15,5 +15,5 @@ def run_test(ctx):
     s = ctx.xl("status")
     require(not s["desired_running"] and not ctx.pid("xray"), "FAIL: unexpected restart")
     ctx.xl("start")
-    ctx.ready()
+    ctx.refresh_route(ctx.ready())
     ctx.traffic()

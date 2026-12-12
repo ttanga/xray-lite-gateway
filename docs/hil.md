@@ -174,7 +174,7 @@ xl cleanup
 python3 scripts/hil-regression.py full --egress 187.7.203.205
 ```
 
-Требуются USB ADB, настроенный профиль Gateway и тестовый CIDR. `--serial`, `--egress` и `--dns` задают параметры стенда. `quick` проверяет baseline и API, `full` выбирает все сценарии. Runner запоминает `desired_running` и `autostart`, временно отключает Autostart и при необходимости запускает Gateway для сетевого baseline. После успеха, ошибки, Ctrl+C или SIGTERM он восстанавливает оба значения на доступном устройстве и проверяет их чтением. Ошибка восстановления приводит к ненулевому коду выхода. При первой ошибке Runner прекращает запуск сценариев и удаляет только созданный им host route. При смене IP Runner перестраивает собственный маршрут. Для Wi-Fi и перезагрузки требуется явный флаг `--disruptive` и USB ADB.
+Требуются USB ADB и настроенный профиль Gateway. `--serial`, `--egress` и `--dns` задают параметры стенда. `quick` проверяет baseline и API, `full` выбирает все сценарии. При каждом запуске Runner определяет IPv4 и интерфейс Mac, а также текущие IPv4, интерфейс, подсеть и upstream Pixel. Если сохранённые LAN settings не подходят, Runner снимает подтверждённый тестовый host route через Pixel перед `cleanup` и применяет временные настройки. Autostart временно отключается. После успеха, ошибки, Ctrl+C или SIGTERM Runner возвращает исходные LAN settings, `desired_running` и `autostart`, удаляет свой маршрут и возвращает ранее снятый маршрут после проверки защиты Pixel. Ошибка восстановления приводит к ненулевому коду выхода. Для Wi-Fi и перезагрузки требуется явный флаг `--disruptive` и USB ADB.
 
 `reboot_running` проверяет автономную загрузку с Desired Start, готовность правил и слушателей, TCP egress и UDP DNS. `reboot_stopped` проверяет автономную загрузку Controller с Desired Stop, обе цепочки `XLG2_FORWARD` и их хуки, отсутствие Xray, TPROXY и policy routing, а также таймауты TCP и UDP через Pixel. После этого сценарий проверяет возобновление трафика через VPN по Start. IPv6 проверяется по правилам. Независимая проверка счётчика IPv6 DROP при включённом forwarding остаётся ручной.
 
@@ -182,7 +182,7 @@ python3 scripts/hil-regression.py full --egress 187.7.203.205
 
 Запускайте на согласованном стенде с актуальным Controller. Подключите только тестовый Pixel по USB и убедитесь, что оба исходных профиля уже сохранены. Серверы в исходных профилях могут быть доменами. Для запущенного Gateway примените сохранённый выбор до начала проверки. Runner сохраняет исходный выбор, `desired_running` и `autostart`. Через Controller он клонирует профили под уникальными именами, меняет только IPv4 и порт серверов, создаёт временную цепочку из двух клонов и перезапускает Gateway. SNI и остальные параметры копируются внутри Controller.
 
-Пример `~/.config/xray-lite-gateway/hil.json` с заданными endpoint для `vless-reality` и `backup`. Подставьте serial, интерфейс, адрес Pixel и измеренные egress и DNS-ответы согласованного стенда. В частности, замените демонстрационный `203.0.113.22` фактическим egress резерва. Пары IPv4:порт и egress обоих профилей должны различаться. Для обычных сценариев `expected_egress` задаёт ожидаемый выход исходного выбора Gateway.
+Пример `~/.config/xray-lite-gateway/hil.json` с заданными endpoint для `vless-reality` и `backup`. Подставьте serial и измеренные egress и DNS-ответы согласованного стенда. В частности, замените демонстрационный `203.0.113.22` фактическим egress резерва. Пары IPv4:порт и egress обоих профилей должны различаться. Для обычных сценариев `expected_egress` задаёт ожидаемый выход исходного выбора Gateway.
 
 ```json
 {
@@ -190,18 +190,15 @@ python3 scripts/hil-regression.py full --egress 187.7.203.205
   "expected_egress": "187.7.203.205",
   "dns": "104.20.23.154,172.66.147.243",
   "vpn_chain": {
-    "pixel_next_hop": "192.168.1.25",
-    "client_interface": "en0",
     "primary": {"profile": "vless-reality", "ip": "187.7.203.205", "port": 443, "egress": "187.7.203.205"},
     "backup": {"profile": "backup", "ip": "89.124.4.164", "port": 443, "egress": "203.0.113.22"}
   }
 }
 ```
 
-Заранее проверьте host route к `1.1.1.1`. Runner сверяет адрес Pixel и интерфейс из конфига перед изменением стенда и сохраняет этот заранее настроенный маршрут. Команды для его установки приведены в разделе [Маршруты macOS и baseline](#маршруты-macos-и-baseline).
+Runner проверяет host route к `1.1.1.1` по обнаруженному адресу Pixel и интерфейсу Mac. При необходимости он создаёт тестовый маршрут.
 
 ```sh
-route -n get -inet 1.1.1.1
 python3 scripts/hil-regression.py --list --group vpn-chain
 python3 scripts/hil-regression.py --config "$HOME/.config/xray-lite-gateway/hil.json" \
   --only vpn_chain_failover,vpn_chain_restart_cleanup --disruptive
@@ -228,7 +225,7 @@ python3 scripts/hil-regression.py --recover-vpn-chain \
 
 ## Модульный Runner
 
-`python3 scripts/hil-regression.py --list` не требует устройства. Фильтры можно заранее проверить командой `python3 scripts/hil-regression.py --list --only reboot_running,reboot_stopped`. Для отдельных запусков используйте `--only reboot_running --disruptive` или `--only reboot_stopped --disruptive`. Доступны также `--group recovery`, `--all` и `--exclude reboot_running,reboot_stopped`. Настройки вне Git хранятся в `~/.config/xray-lite-gateway/hil.json` (`serial`, `expected_egress`, `dns`). CLI имеет приоритет. Каждый модуль `scripts/hil/tests/*.py` объявляет NAME, GROUPS, ORDER, DISRUPTIVE, NEEDS_ROUTE и run_test(ctx). Общий Context обнаруживает окружение один раз, обновляет адрес после сетевых переходов и владеет маршрутами. Перед выбранным сетевым сценарием выполняется baseline. Поддерживается macOS. Визуальный UI и проверка владения режимом Low Latency остаются ручными.
+`python3 scripts/hil-regression.py --list` не требует устройства. Фильтры можно заранее проверить командой `python3 scripts/hil-regression.py --list --only reboot_running,reboot_stopped`. Для отдельных запусков используйте `--only reboot_running --disruptive` или `--only reboot_stopped --disruptive`. Доступны также `--group recovery`, `--all` и `--exclude reboot_running,reboot_stopped`. Настройки вне Git хранятся в `~/.config/xray-lite-gateway/hil.json` (`serial`, `expected_egress`, `dns`). CLI имеет приоритет. Каждый модуль `scripts/hil/tests/*.py` объявляет NAME, GROUPS, ORDER, DISRUPTIVE, NEEDS_ROUTE и run_test(ctx). Общий Context проверяет окружение перед каждым сценарием и заново обнаруживает параметры после перезагрузки или восстановления сети. Перед выбранным сетевым сценарием выполняется baseline. Поддерживается macOS. Визуальный UI и проверка владения режимом Low Latency остаются ручными.
 
 ### Автоматические сценарии VPN switching
 

@@ -253,6 +253,7 @@ class RunnerTest(unittest.TestCase):
                 ctx = Context(SimpleNamespace(serial=CONFIG["serial"]))
                 ctx.root = fixture.root
                 ctx.discover = Mock()
+                ctx.prepare_test_route = Mock()
                 ctx.prepare_vpn_chain = Mock()
                 ctx.vpn_fault = VPNFirewall(ctx)
                 ctx.restore_intent = Mock()
