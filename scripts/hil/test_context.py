@@ -166,6 +166,8 @@ class EnvironmentTest(unittest.TestCase):
             self.assertEqual(ctx.observed_lan, self.lan)
             self.assertEqual(self.settings["lan"]["source"], self.local + "/32")
             self.assertTrue(self.guarded)
+            if ctx.scenario == "baseline":
+                self.assertEqual(self.host_route, (self.lan["address"], self.iface))
             self.assertEqual(sum(event == ("cleanup", None) for event in self.events), 1)
             self.assertEqual(self.events.count(("discover", self.local)), 1)
 
@@ -290,6 +292,7 @@ class EnvironmentTest(unittest.TestCase):
 
     def test_refresh_rediscovers_subnet_upstream_interfaces_and_addresses(self):
         self.settings["lan"] = {**self.settings["lan"], "source": "", "interface": ""}
+        original = deepcopy(self.settings)
         self.host_route = None
         self.error = ""
         ctx = self.context(SimpleNamespace(serial="offline-test", egress="192.0.2.8", dns="192.0.2.9"))
@@ -312,6 +315,39 @@ class EnvironmentTest(unittest.TestCase):
             self.assertEqual([ip for name, ip in self.events if name == "discover"], ["10.0.0.50", "10.0.1.7"])
             ctx.close()
             self.assertIsNone(self.host_route)
+            self.assertEqual(self.settings, original)
+
+    def test_startup_detaches_route_to_previous_pixel_with_compatible_lan(self):
+        self.settings["lan"]["source"] = self.local + "/32"
+        self.settings["autostart"] = False
+        self.error = ""
+        self.lan = {**self.lan, "address": "10.0.0.51"}
+        ctx = self.context(SimpleNamespace(serial="offline-test", egress="192.0.2.8", dns="192.0.2.9"))
+        with ExitStack() as stack, redirect_stdout(io.StringIO()):
+            self.mock_commands(stack)
+            ctx.discover()
+            self.assertEqual(ctx.original_route, ("10.0.0.49", "en0"))
+            self.assertIsNone(self.host_route)
+            self.plan = self.lan  # The Controller's network monitor observes the new address.
+            ctx.prepare_test_route()
+            self.assertEqual(self.host_route, ("10.0.0.51", "en0"))
+            with self.assertRaisesRegex(RuntimeError, "original host route no longer points to the protected Pixel"):
+                ctx.close()
+        self.assertEqual([event for event in self.events if event[0] != "discover"],
+                         [("delete", "10.0.0.49"), ("add", "10.0.0.51"), ("delete", "10.0.0.51")])
+        self.assertIsNone(self.host_route)
+
+    def test_unrecognized_static_route_is_left_in_place(self):
+        self.settings["lan"]["source"] = self.local + "/32"
+        self.settings["autostart"] = False
+        self.error = ""
+        self.host_route = ("10.0.0.99", "en0")
+        result, seen, errors = self.run_main("--only", "baseline")
+        self.assertEqual(result, 1, errors)
+        self.assertIn("foreign host route", errors)
+        seen.assert_not_called()
+        self.assertEqual(self.host_route, ("10.0.0.99", "en0"))
+        self.assertEqual(self.events, [("discover", "10.0.0.50")])
 
     def test_stopped_gateway_keeps_guards_and_restores_route_without_start(self):
         self.desired = False

@@ -195,10 +195,13 @@ class Context:
             ctx.original_lan = settings["lan"].copy()
             ctx.original_guards = status["guard_ipv4"] or status["guard_ipv6"]
         with defer_interrupts():
+            previous = (ctx.hop or saved.get("address"), ctx.iface or iface)
             if changed:
-                ctx.cleanup_lan({(ctx.hop, ctx.iface), (hop, iface), (saved.get("address"), iface)})
-            elif ctx.hop and (ctx.hop, ctx.iface) != (hop, iface):
-                ctx.detach_test_route({(ctx.hop, ctx.iface)})
+                ctx.cleanup_lan({previous, (hop, iface), (saved.get("address"), iface)})
+            elif previous[0] and previous != (hop, iface):
+                # At startup the controller's saved plan can still identify
+                # the old Pixel next hop even when LAN settings need no edit.
+                ctx.detach_test_route({previous})
             ctx.default, ctx.local, ctx.observed_lan = default, local, observed
             ctx.hop, ctx.iface = hop, iface
             # Startup and explicit network recovery can require a new host route.
