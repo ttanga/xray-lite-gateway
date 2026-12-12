@@ -25,9 +25,9 @@ def recover(args):
             verify_usb(args.serial)
             VPNSession(Context(args), path, data).close()
     except (Exception, KeyboardInterrupt) as e:
-        print(f"VPN chain recovery failed for {path}: {e}", file=sys.stderr)
+        print(f"VPN recovery failed for {path}: {e}", file=sys.stderr)
         return 1
-    print(f"VPN chain rollback completed: {path}", flush=True)
+    print(f"VPN rollback completed: {path}", flush=True)
     return 0
 
 def main():
@@ -53,7 +53,7 @@ def main():
     p.add_argument("--dns")
     p.add_argument("--disruptive", action="store_true")
     p.add_argument("--recover-vpn-chain", type=Path, metavar="JOURNAL",
-                   help="finish a recorded VPN chain rollback without running scenarios")
+                   help="finish a recorded VPN rollback without running scenarios")
     a = p.parse_args()
     if a.recover_vpn_chain:
         if a.list or a.only or a.group or a.all or a.exclude or a.mode != "full":
@@ -80,8 +80,10 @@ def main():
     a.serial = a.serial or config.get("serial", "27081JEGR16707")
     pending = rollback_path(a.config)
     if pending.exists() or pending.is_symlink():
-        p.error(f"VPN chain rollback pending; use --recover-vpn-chain '{pending}'")
+        p.error(f"VPN rollback pending; use --recover-vpn-chain '{pending}'")
     chain_selected = any(getattr(t, "NEEDS_VPN_CHAIN", False) for t in selected)
+    a.needs_primary = any(t.NEEDS_ROUTE and not getattr(t, "NEEDS_VPN_CHAIN", False)
+                          and (a.disruptive or not t.DISRUPTIVE) for t in selected)
     a.legacy_vpn_chain = any(getattr(t, "NEEDS_VPN_CHAIN", False) and
                              not getattr(t, "VPN_SWITCHING", False) for t in selected)
     a.vpn_chain = None
@@ -93,7 +95,19 @@ def main():
                 p.error(f"invalid vpn_chain config: {e}")
         elif only or group in ("vpn-chain", "vpn_switching"):
             p.error("VPN chain scenarios require vpn_chain config")
-    a.egress = a.egress or config.get("expected_egress") or (a.vpn_chain.primary.egress if a.vpn_chain else None)
+    chain_config = config.get("vpn_chain")
+    primary = chain_config.get("primary") if isinstance(chain_config, dict) else None
+    primary = primary if isinstance(primary, dict) else {}
+    a.primary_profile = config.get("primary_profile", primary.get("profile"))
+    if a.needs_primary and a.primary_profile is not None and (
+            not isinstance(a.primary_profile, str) or not a.primary_profile):
+        p.error("primary_profile must name an existing standalone VPN profile")
+    a.egress = a.egress or config.get("expected_egress")
+    if not a.egress:
+        if a.needs_primary and a.primary_profile == primary.get("profile"):
+            a.egress = primary.get("egress")
+        if not a.egress and a.vpn_chain and not a.needs_primary:
+            a.egress = a.vpn_chain.primary.egress
     a.dns = a.dns or config.get("dns", "104.20.23.154,172.66.147.243")
     if not a.egress:
         p.error("--egress or expected_egress in config required")

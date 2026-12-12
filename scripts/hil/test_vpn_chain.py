@@ -321,6 +321,7 @@ class SessionTest(unittest.TestCase):
         self.profiles = {"primary": ("one.example.test", 443), "backup": ("two.example.test", 8443)}
         self.chains = {"original": ["primary", "backup"]}
         self.active_chain, self.active_profile = "original", ""
+        self.stored_profile = "primary"
         self.running_chain, self.running_profile = "original", "primary"
         self.desired = self.autostart = True
         self.pid = 10
@@ -339,9 +340,11 @@ class SessionTest(unittest.TestCase):
         if command == "select":
             self.active_chain = req["name"] if req["chain"] else ""
             self.active_profile = "" if req["chain"] else req["name"]
+            if not req["chain"]:
+                self.stored_profile = req["name"]
             if self.active_chain == "original" or self.active_profile == "primary":
                 self.assertEqual(self.firewall.rules, [FOREIGN])
-        if command == "restart":
+        if command in ("start", "restart"):
             self.running_chain = self.active_chain
             self.running_profile = self.chains[self.running_chain][0] if self.running_chain else self.active_profile
             self.desired = True
@@ -363,7 +366,7 @@ class SessionTest(unittest.TestCase):
             raise subprocess.TimeoutExpired(command, 1)
         return {
             "active_chain": self.active_chain, "active_profile": self.active_profile,
-            "stored_profile": self.active_profile or "primary", "switching": False,
+            "stored_profile": self.stored_profile, "switching": False,
             "running_chain": self.running_chain, "running_profile": self.running_profile,
             "profiles": list(self.profiles), "chains": self.chains.copy(), "desired_running": self.desired,
             "profile_servers": {name: endpoint[0] for name, endpoint in self.profiles.items()},
@@ -382,6 +385,54 @@ class SessionTest(unittest.TestCase):
         session = VPNSession.begin(self.ctx, self.source, status)
         self.ctx.configure_autostart(False)
         return session
+
+    def test_standalone_primary_transitions_to_legacy_chain_and_switching(self):
+        self.stored_profile = "backup"
+        self.ctx.a.vpn_chain = self.source
+        with redirect_stdout(io.StringIO()):
+            status = self.xl("status")
+            session = VPNSession.begin(self.ctx, self.source, status, preserve_stored=True)
+            self.ctx.vpn_session, self.ctx.vpn_fault = session, session.firewall
+            self.ctx.configure_autostart(False)
+            session.select_primary("primary", status)
+            self.assertEqual((self.running_chain, self.running_profile), ("", "primary"))
+            self.assertEqual(read_rollback(session.path)["stored_profile"], "backup")
+
+            self.ctx.prepare_vpn_chain()
+            self.assertEqual(self.running_chain, self.ctx.vpn_chain.name)
+            self.assertEqual(self.running_profile, self.ctx.vpn_chain.primary.profile)
+            self.assertEqual(self.ctx.vpn_session.path, session.path)
+
+            with self.ctx.vpn_switch_session() as switching:
+                self.assertEqual((self.active_chain, self.stored_profile), ("original", "backup"))
+                self.assertEqual(switching.data["stored_profile"], "backup")
+                self.assertFalse(set(session.data["created"]) & (set(self.chains) | set(self.profiles)))
+                switching.command("select", name=switching.endpoints[0].profile, chain=False)
+                self.ctx.xl("restart")
+
+        self.assertEqual((self.active_chain, self.running_chain, self.stored_profile),
+                         ("original", "original", "backup"))
+        self.assertTrue(self.desired and self.autostart)
+        self.assertEqual(set(self.profiles), {"primary", "backup"})
+        self.assertEqual(set(self.chains), {"original"})
+        self.assertFalse(session.path.exists())
+
+    def test_replays_selection_only_journal_and_restores_original_stop(self):
+        status = self.xl("stop")
+        session = VPNSession.begin(self.ctx, None, status)
+        session.select_primary("primary", status)
+        self.assertFalse(self.desired)
+        self.xl("start")
+        self.ctx.wait_android.side_effect = RuntimeError("device disconnected")
+        with self.assertRaisesRegex(RuntimeError, "rollback pending"):
+            session.close()
+        record = read_rollback(session.path)
+        self.ctx.wait_android.side_effect = None
+        with redirect_stdout(io.StringIO()):
+            VPNSession(self.ctx, session.path, record).close()
+        self.assertEqual((self.active_chain, self.stored_profile), ("original", "primary"))
+        self.assertEqual((self.pid, self.desired, self.autostart), (0, False, True))
+        self.assertFalse(session.path.exists())
 
     def test_rolls_back_after_partial_creation_with_lost_reply(self):
         for failed in ("clone-profile", "chains"):

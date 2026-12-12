@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 from hil.context import Context, LAN_CHANGE_REJECTED
 from hil.vpn_chain import Endpoint, VpnChain
+from hil.vpn_session import read_rollback, rollback_path
 
 
 class EnvironmentTest(unittest.TestCase):
@@ -27,10 +28,11 @@ class EnvironmentTest(unittest.TestCase):
         self.settings = deepcopy(self.original)
         self.desired = self.guarded = True
         self.error = LAN_CHANGE_REJECTED
+        self.active_chain, self.stored_profile = "", "primary"
         self.plan = self.lan
         self.host_route = self.lan["address"], self.iface
         self.events = []
-        self.after_configure = self.after_add = None
+        self.after_configure = self.after_add = self.after_select = None
 
     def context(self, args):
         ctx = Context(args)
@@ -69,6 +71,8 @@ class EnvironmentTest(unittest.TestCase):
         self.fail(f"unexpected command {cmd}")
 
     def root(self, cmd):
+        if cmd == "iptables -w 5 -t filter -S":
+            return ""
         if cmd == "ip -4 route get " + self.local:
             return f"{self.local} dev {self.lan['interface']} src {self.lan['address']} uid 0\n    cache"
         if cmd == "ip -4 route show table all":
@@ -99,13 +103,29 @@ class EnvironmentTest(unittest.TestCase):
             self.plan = self.lan
         if command == "stop":
             self.desired = False
+        if command == "select":
+            self.assertFalse(self.desired)
+            selection = json.loads(data)
+            if selection["chain"]:
+                self.active_chain = selection["name"]
+            else:
+                self.active_chain, self.stored_profile = "", selection["name"]
+            if self.after_select:
+                notify, self.after_select = self.after_select, None
+                notify()
         if command == "shutdown":
             self.assertFalse(self.desired)
             self.guarded = True  # Relaunch on the next status read reinstalls the guards.
             self.plan = self.lan
+        profile = "" if self.active_chain else self.stored_profile
         return {"desired_running": self.desired, "settings": deepcopy(self.settings), "lan": self.plan,
                 "state": "error" if self.error else "running" if self.desired else "stopped",
                 "last_error": self.error, "gateway_version": "offline-test", "xray_pid": int(self.desired),
+                "active_chain": self.active_chain, "active_profile": profile, "stored_profile": self.stored_profile,
+                "running_chain": self.active_chain if self.desired else "",
+                "running_profile": (profile or "backup") if self.desired else "",
+                "selection_pending": False, "profiles": ["primary", "backup"],
+                "chains": {"Home VPN": ["primary", "backup"]},
                 "guard_ipv4": self.guarded, "guard_ipv6": self.guarded,
                 **dict.fromkeys(("capture", "policy_routing", "listener_guard", "listeners"), self.desired)}
 
@@ -114,7 +134,7 @@ class EnvironmentTest(unittest.TestCase):
         stack.enter_context(patch("hil.context.run", side_effect=self.run_command))
         stack.enter_context(patch("hil.context.sp.run", return_value=SimpleNamespace(returncode=0)))
 
-    def run_main(self, *selection, scenario=None):
+    def run_main(self, *selection, scenario=None, settings=None):
         script = Path(__file__).resolve().parents[1] / "hil-regression.py"
         spec = importlib.util.spec_from_file_location("hil_regression", script)
         runner = importlib.util.module_from_spec(spec)
@@ -122,9 +142,12 @@ class EnvironmentTest(unittest.TestCase):
         seen = Mock(side_effect=scenario)
         with ExitStack() as stack:
             config = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "hil.json"
+            if settings:
+                config.write_text(json.dumps(settings))
             argv = [str(script), "--config", str(config), "--egress", "192.0.2.8", *selection]
             stack.enter_context(patch("sys.argv", argv))
             stack.enter_context(patch.object(runner, "Context", side_effect=self.context))
+            stack.enter_context(patch("hil.vpn_chain.verify_usb"))
             for path in (script.parent / "hil/tests").glob("*.py"):
                 if not path.name.startswith("_"):
                     module = importlib.import_module("hil.tests." + path.stem)
@@ -133,7 +156,9 @@ class EnvironmentTest(unittest.TestCase):
             self.mock_commands(stack)
             stack.enter_context(redirect_stdout(io.StringIO()))
             errors = stack.enter_context(redirect_stderr(io.StringIO()))
-            return runner.main(), seen, errors.getvalue()
+            result = runner.main()
+            self.assertFalse(rollback_path(config).exists(), errors.getvalue())
+            return result, seen, errors.getvalue()
 
     def test_full_group_and_isolated_use_same_initialization(self):
         def scenario(ctx):
@@ -178,6 +203,47 @@ class EnvironmentTest(unittest.TestCase):
                              (self.lan["address"], self.iface))
             ctx.close()
         self.assert_restored()
+
+    def test_ordinary_modes_select_primary_once_and_restore_original_chain(self):
+        def scenario(ctx):
+            self.assertEqual((self.active_chain, self.stored_profile), ("", "primary"))
+            self.assertEqual(self.events.count(("select", None)), 1)
+            self.assertEqual(self.events.count(("discover", self.local)), 1)
+            record = read_rollback(rollback_path(ctx.a.config))
+            self.assertEqual(record["selection"], {"name": "Home VPN", "chain": True})
+            self.assertEqual(record["stored_profile"], "backup")
+            self.assertEqual(record["endpoints"], [])
+
+        for selection in (("full",), ("--group", "quick"), ("--only", "reboot_stopped", "--disruptive")):
+            with self.subTest(selection=selection):
+                self.setUp()
+                self.active_chain, self.stored_profile = "Home VPN", "backup"
+                settings = {"primary_profile": "primary"} if selection[0] == "full" else {
+                    "vpn_chain": {"primary": {"profile": "primary", "egress": "192.0.2.8"}}
+                }
+                result, seen, errors = self.run_main(*selection, scenario=scenario, settings=settings)
+                self.assertEqual(result, 0, errors)
+                self.assertGreater(seen.call_count, 0)
+                self.assertEqual((self.active_chain, self.stored_profile), ("Home VPN", "backup"))
+                self.assert_restored()
+
+    def test_primary_selection_is_restored_after_failure_and_interruption(self):
+        def fail(_ctx):
+            raise RuntimeError("scenario failed")
+
+        for interrupt in (None, signal.SIGINT, signal.SIGTERM):
+            with self.subTest(interrupt=interrupt):
+                self.setUp()
+                self.active_chain, self.stored_profile = "Home VPN", "backup"
+                if interrupt:
+                    self.after_select = lambda: signal.raise_signal(interrupt)
+                result, seen, errors = self.run_main("--only", "baseline", scenario=fail,
+                                                     settings={"primary_profile": "primary"})
+                self.assertEqual(result, 1, errors)
+                self.assertIn(interrupt.name if interrupt else "scenario failed", errors)
+                self.assertEqual(seen.call_count, int(interrupt is None))
+                self.assertEqual((self.active_chain, self.stored_profile), ("Home VPN", "backup"))
+                self.assert_restored()
 
     def assert_restored(self):
         self.assertEqual(self.settings, self.original)

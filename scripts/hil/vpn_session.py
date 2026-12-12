@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import tempfile
+import unicodedata
 
 from hil.context import require
 from hil.vpn_chain import Endpoint, VPNFirewall
@@ -29,18 +30,25 @@ def read_rollback(path):
     require(data["version"] == 1 and re.fullmatch(r"[A-Za-z0-9]+", data["serial"]),
             "invalid rollback version or serial")
     name = data["chain"]
-    require(re.fullmatch(r"hil-[0-9a-f]{24}", name), "invalid rollback test chain name")
+    require(name is None or re.fullmatch(r"hil-[0-9a-f]{24}", name), "invalid rollback test chain name")
     endpoints = [Endpoint.from_config(entry) for entry in data["endpoints"]]
-    profiles = [name + "-primary", name + "-backup"]
-    chains = {name}
+    profiles = [name + "-primary", name + "-backup"] if name else []
+    chains = {name} if name else set()
     if data.get("switching"):
+        require(name, "invalid rollback switching chain")
         profiles.append(name + "-blocked")
         chains.update((name + "-reverse", name + "-fallback"))
+    if name is None or data.get("switching") or "stored_profile" in data:
         require(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", data["stored_profile"])
                 and data["stored_profile"] not in profiles, "invalid rollback stored profile")
     require([entry.profile for entry in endpoints] == profiles, "invalid rollback test profiles")
     original = Selection(**data["selection"])
-    require(type(original.chain) is bool and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", original.name)
+    if original.chain:
+        valid_name = (0 < len(original.name) <= 128 and original.name == original.name.strip()
+                      and all(unicodedata.category(ch) != "Cc" for ch in original.name))
+    else:
+        valid_name = re.fullmatch(r"[A-Za-z0-9_-]{1,64}", original.name)
+    require(type(original.chain) is bool and valid_name
             and original.name not in chains.union(profiles), "invalid original Gateway selection")
     for key in ("desired", "autostart"):
         require(type(data[key]) is bool, f"invalid rollback field {key}")
@@ -52,7 +60,7 @@ def read_rollback(path):
 class VPNSession:
     def __init__(self, ctx, path, data):
         self.ctx, self.path, self.data = ctx, path, data
-        self.selection = Selection(**data["selection"])
+        self.test_selection = self.selection = Selection(**data["selection"])
         self.endpoints = [Endpoint.from_config(entry) for entry in data["endpoints"]]
         self.firewall = VPNFirewall(ctx, lambda name: self.record("firewall", name))
         self.firewall.attempted.update(ep.rule for ep in self.endpoints if ep.profile in data["firewall"])
@@ -60,11 +68,12 @@ class VPNSession:
         self.prepared = False
 
     @classmethod
-    def begin(cls, ctx, source, status, *, switching=False):
+    def begin(cls, ctx, source, status, *, switching=False, preserve_stored=False):
         path = rollback_path(ctx.a.config)
-        temporary = source.temporary("hil-" + secrets.token_hex(12))
-        endpoints = [temporary.primary, temporary.backup]
-        chains = {temporary.name}
+        temporary = source.temporary("hil-" + secrets.token_hex(12)) if source else None
+        endpoints = [temporary.primary, temporary.backup] if temporary else []
+        name = temporary.name if temporary else None
+        chains = {name} if name else set()
         if switching:
             require("switching" in status and status.get("stored_profile"),
                     "INVALID: Controller lacks VPN switching support")
@@ -82,10 +91,12 @@ class VPNSession:
         data = {
             "version": 1, "serial": ctx.a.serial, "selection": asdict(selection),
             "desired": status["desired_running"], "autostart": status["settings"]["autostart"],
-            "chain": temporary.name, "endpoints": [asdict(ep) for ep in endpoints], "created": [], "firewall": [],
+            "chain": name, "endpoints": [asdict(ep) for ep in endpoints], "created": [], "firewall": [],
         }
+        if preserve_stored or switching or not temporary:
+            data["stored_profile"] = status["stored_profile"]
         if switching:
-            data.update(switching=True, stored_profile=status["stored_profile"])
+            data["switching"] = True
         session = cls(ctx, path, data)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -122,13 +133,30 @@ class VPNSession:
     def command(self, command, **data):
         return self.ctx.xl(command, json.dumps(data))
 
+    def select_primary(self, profile, status):
+        ctx = self.ctx
+        target = Selection(profile, False)
+        # Selecting while stopped persists the standalone profile without a
+        # live-switch health probe. Stop retains both FORWARD guards.
+        if status["desired_running"]:
+            ctx.xl("stop")
+        selected = self.command("select", **asdict(target))
+        require(Selection.from_status(selected) == target and not selected["selection_pending"],
+                "FAIL: standalone primary selection readback mismatch")
+        if status["desired_running"]:
+            ctx.xl("start")
+            running = ctx.ready()
+            require(running["running_profile"] == profile and not running["running_chain"],
+                    "FAIL: standalone primary is not running")
+        self.test_selection = target
+
     def prepare(self, source):
         if self.prepared:
             return
         ctx = self.ctx
         status = ctx.xl("status")
         source.verify_route(ctx, status)
-        require(Selection.from_status(status) == self.selection, "INVALID: Gateway selection changed before HIL")
+        require(Selection.from_status(status) == self.test_selection, "INVALID: Gateway selection changed before HIL")
         self.firewall.verify_absent()
         sources = [source.primary, source.backup]
         if self.data.get("switching"):
@@ -161,10 +189,10 @@ class VPNSession:
                 self.firewall.verify_absent()
             ctx.wait_android()
             status = ctx.xl("status")
-            if self.data.get("switching"):
+            stored = self.data.get("stored_profile")
+            if stored is not None:
                 if status["desired_running"] or status["xray_pid"]:
-                    status = ctx.xl("stop")
-                stored = self.data["stored_profile"]
+                    ctx.xl("stop")
                 status = self.command("select", name=stored, chain=False)
                 if self.selection.chain:
                     status = self.command("select", **asdict(self.selection))
@@ -172,6 +200,8 @@ class VPNSession:
             else:
                 status = ctx.wait_switch(status, allow_failure=True)
                 if Selection.from_status(status) != self.selection:
+                    if not self.data["desired"] and status["desired_running"]:
+                        ctx.xl("stop")
                     status = self.command("select", **asdict(self.selection))
             require(Selection.from_status(status) == self.selection, "RESTORE: Gateway selection readback mismatch")
             ctx.original_intent = self.data["desired"], self.data["autostart"]
@@ -184,10 +214,12 @@ class VPNSession:
                     "RESTORE: Gateway state or applied selection differs from the original")
             self.path.unlink()
         except (Exception, KeyboardInterrupt) as e:
-            raise RuntimeError(f"{e}\nVPN chain rollback pending: {self.path}") from e
+            raise RuntimeError(f"{e}\nVPN rollback pending: {self.path}") from e
 
     def chains(self):
         name = self.data["chain"]
+        if name is None:
+            return {}
         profiles = [ep.profile for ep in self.endpoints]
         chains = {name: profiles[:2]}
         if self.data.get("switching"):

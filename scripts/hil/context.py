@@ -106,6 +106,9 @@ class Context:
         }
 
     def discover(ctx):
+        from hil.vpn_chain import VPNFirewall, verify_usb
+        from hil.vpn_session import Selection, VPNSession
+
         require(sys.platform == "darwin", "INVALID: host adapter not implemented for " + sys.platform)
         ipaddress.IPv4Address(ctx.a.egress)
         for answer in ctx.a.dns.split(","):
@@ -117,21 +120,35 @@ class Context:
         s = ctx.xl("status")
         ctx.settings = s["settings"]
         ctx.version = s["gateway_version"]
+        primary = None
+        if getattr(ctx.a, "needs_primary", False):
+            require(not s["selection_pending"] and not s.get("switching"),
+                    "INVALID: apply the saved Gateway selection before HIL")
+            profile = ctx.a.primary_profile or s["active_profile"]
+            require(profile, "INVALID: set primary_profile or vpn_chain.primary.profile for ordinary HIL")
+            require(profile in s["profiles"], "INVALID: configured primary profile does not exist")
+            if Selection.from_status(s) != Selection(profile, False):
+                primary = profile
+                if not chain:
+                    verify_usb(ctx.a.serial)
         if chain:
-            from hil.vpn_chain import VPNFirewall
             chain.verify_controller(s)
+        if chain or primary:
             VPNFirewall(ctx).verify_absent()
         require(sp.run(["sudo", "-v"]).returncode == 0, "INVALID: sudo")
         current = ctx.refresh_environment(s, disable_autostart=True)
         if chain:
             chain = ctx.a.vpn_chain
-            status = ctx.intent_status(ctx.prepare_test_route(current, start=False))
-            chain.preflight(ctx, status)
-        if chain and getattr(ctx.a, "legacy_vpn_chain", True):
-            from hil.vpn_session import VPNSession
+            current = ctx.prepare_test_route(current, start=False)
+            chain.preflight(ctx, ctx.intent_status(current))
+        legacy = chain if getattr(ctx.a, "legacy_vpn_chain", True) else None
+        if legacy or primary:
             with defer_interrupts():
-                ctx.vpn_session = VPNSession.begin(ctx, chain, status)
+                ctx.vpn_session = VPNSession.begin(ctx, legacy, ctx.intent_status(current),
+                                                   preserve_stored=bool(primary))
                 ctx.vpn_fault = ctx.vpn_session.firewall
+        if primary:
+            ctx.vpn_session.select_primary(primary, current)
         print("Controller", ctx.version, "Pixel", ctx.hop, "Host", ctx.local, "Default", ctx.default,
               "LAN", ctx.observed_lan, flush=True)
 
