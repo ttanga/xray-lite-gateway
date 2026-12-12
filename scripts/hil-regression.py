@@ -3,6 +3,7 @@
 import argparse
 import importlib
 import json
+import os
 from pathlib import Path
 import signal
 import sys
@@ -10,6 +11,24 @@ import time
 from hil.context import Context, defer_interrupts
 from hil.vpn_chain import VpnChain, verify_usb
 from hil.vpn_session import VPNSession, read_rollback, rollback_path
+
+def status_label(label, stream):
+    colors = {"START": 96, "PASS": 92, "FAIL": 91, "FAILED": 91,
+              "STOP": 91, "ERROR": 91, "SKIP": 93, "WARNING": 93,
+              "INCONCLUSIVE": 93, "RESTORED": 95, "CLEANUP": 95}
+    key = label.split("=", 1)[0].rstrip(":").upper()
+    color = colors.get(key)
+    if key == "FAILED" and label == "FAILED=0":
+        color = 92
+    if color and stream.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb":
+        return f"\033[1;{color}m{label}\033[0m"
+    return label
+
+
+def status_print(label, *args, file=None, **kwargs):
+    stream = sys.stdout if file is None else file
+    print(status_label(label, stream), *args, file=stream, **kwargs)
+
 
 def interrupt(signum, _frame):
     raise KeyboardInterrupt(signal.Signals(signum).name)
@@ -121,16 +140,16 @@ def main():
         for t in selected:
             stage = t.NAME
             if t.DISRUPTIVE and not a.disruptive:
-                print("SKIP", stage, "(--disruptive required)", flush=True)
+                status_print("SKIP", stage, "(--disruptive required)", flush=True)
                 skipped += 1
                 continue
             if getattr(t, "NEEDS_VPN_CHAIN", False) and not a.vpn_chain:
-                print("SKIP", stage, "(vpn_chain config required)", flush=True)
+                status_print("SKIP", stage, "(vpn_chain config required)", flush=True)
                 skipped += 1
                 continue
             start = time.monotonic()
             ctx.scenario = stage
-            print("START", stage, flush=True)
+            status_print("START", stage, flush=True)
             needs_chain = getattr(t, "NEEDS_VPN_CHAIN", False)
             if t.NEEDS_ROUTE or needs_chain:
                 ctx.prepare_test_route(start=t.NEEDS_ROUTE)
@@ -139,22 +158,23 @@ def main():
             if t.NEEDS_ROUTE and t.NAME != "baseline":
                 ctx.traffic(phase="baseline")
             t.run_test(ctx)
-            print("PASS", stage, f"{time.monotonic()-start:.1f}s", flush=True)
+            status_print("PASS", stage, f"{time.monotonic()-start:.1f}s", flush=True)
             passed += 1
     except (Exception, KeyboardInterrupt) as e:
-        print("STOP", stage, str(e), file=sys.stderr)
+        status_print("STOP", stage, str(e), file=sys.stderr)
         failed = True
     finally:
         try:
             with defer_interrupts():
                 ctx.close()
         except (Exception, KeyboardInterrupt) as e:
-            print("Cleanup:", e, file=sys.stderr)
+            status_print("Cleanup:", e, file=sys.stderr)
             failed = True
         finally:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)
-    print(f"PASS={passed} SKIP={skipped} FAILED={int(failed)}")
+    print(" ".join(status_label(label, sys.stdout) for label in
+                   (f"PASS={passed}", f"SKIP={skipped}", f"FAILED={int(failed)}")))
     return int(failed)
 
 if __name__ == "__main__":
