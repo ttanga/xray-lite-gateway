@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -91,6 +93,26 @@ func xrayAPIOutput(ctx context.Context, binary string, data []byte, args ...stri
 
 var runXrayAPI = xrayAPIOutput
 
+func xrayAPIError(message string, err error) error {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		// CLI errors may embed serialized handlers or credentials. Publish
+		// fixed categories instead of forwarding the message from stderr.
+		stderr := string(exit.Stderr)
+		switch {
+		case strings.Contains(stderr, "failed to dial"):
+			message += " (control socket unavailable)"
+		case strings.Contains(stderr, "DeadlineExceeded"):
+			message += " (API deadline exceeded)"
+		case strings.Contains(stderr, "address already in use"), strings.Contains(stderr, "existing tag found"):
+			message += " (handler already in use)"
+		case strings.Contains(stderr, "failed to build conf"):
+			message += " (config rejected)"
+		}
+	}
+	return errors.New(message)
+}
+
 type xrayControl struct{ binary, run string }
 
 func (x xrayControl) call(ctx context.Context, data []byte, command string, args ...string) ([]byte, error) {
@@ -101,7 +123,7 @@ func (x xrayControl) call(ctx context.Context, data []byte, command string, args
 func (x xrayControl) addRules(ctx context.Context, rules []xrayRule, appendRules bool) error {
 	config, _ := json.Marshal(xrayObject{"routing": xrayObject{"rules": rules}})
 	if _, err := x.call(ctx, config, "adrules", "-append="+strconv.FormatBool(appendRules), "stdin:"); err != nil {
-		return errors.New("cannot apply Xray routing rules")
+		return xrayAPIError("cannot apply Xray routing rules", err)
 	}
 	return nil
 }
@@ -119,7 +141,10 @@ func (x xrayControl) applyRoute(rules []xrayRule) error {
 			Tag     string `json:"tag"`
 		} `json:"rules"`
 	}
-	if err != nil || json.Unmarshal(output, &result) != nil || len(result.Rules) != len(rules) {
+	if err != nil {
+		return xrayAPIError("cannot verify Xray LAN route", err)
+	}
+	if json.Unmarshal(output, &result) != nil || len(result.Rules) != len(rules) {
 		return errors.New("cannot verify Xray LAN route")
 	}
 	for i, rule := range result.Rules {
@@ -145,12 +170,12 @@ func (x xrayControl) removeVPN(h vpnHandlers) error {
 		probes[tag], outbounds[h.outbound(i)] = true, true
 	}
 	if _, err := x.call(ctx, nil, "rmrules", ruleTags...); err != nil {
-		return errors.New("cannot remove unused Xray probe rules")
+		return xrayAPIError("cannot remove unused Xray probe rules", err)
 	}
-	if err := x.removeHandlers(ctx, "lsi", "rmi", "inbounds", probes, "-isOnlyTags=true"); err != nil {
+	if err := x.removeHandlers(ctx, "lsi", "rmi", "inbounds", "lan", probes, "-isOnlyTags=true"); err != nil {
 		return err
 	}
-	if err := x.removeHandlers(ctx, "lso", "rmo", "outbounds", outbounds); err != nil {
+	if err := x.removeHandlers(ctx, "lso", "rmo", "outbounds", blockOutbound, outbounds); err != nil {
 		return err
 	}
 	for i := range h.count {
@@ -163,24 +188,34 @@ func (x xrayControl) removeVPN(h vpnHandlers) error {
 
 // A failed Add RPC may have installed only part of the set. List the tags
 // before deleting so cleanup is safe to retry after a partial failure.
-func (x xrayControl) removeHandlers(ctx context.Context, list, remove, key string, owned map[string]bool, flags ...string) error {
+func (x xrayControl) removeHandlers(ctx context.Context, list, remove, key, base string, owned map[string]bool, flags ...string) error {
 	output, err := x.call(ctx, nil, list, flags...)
 	type handler struct {
 		Tag string `json:"tag"`
 	}
 	var response map[string][]handler
-	if err != nil || json.Unmarshal(output, &response) != nil {
+	if err != nil {
+		return xrayAPIError("cannot list Xray "+key, err)
+	}
+	if json.Unmarshal(output, &response) != nil {
 		return errors.New("cannot list Xray " + key)
 	}
+	// The LAN inbound and block outbound always remain. An absent or empty
+	// inventory cannot prove that a retired bank is gone.
+	found := false
 	var tags []string
 	for _, h := range response[key] {
+		found = found || h.Tag == base
 		if owned[h.Tag] {
 			tags = append(tags, h.Tag)
 		}
 	}
+	if !found {
+		return errors.New("unrecognized Xray " + key + " inventory")
+	}
 	if len(tags) > 0 {
 		if _, err := x.call(ctx, nil, remove, tags...); err != nil {
-			return errors.New("cannot remove unused Xray " + key)
+			return xrayAPIError("cannot remove unused Xray "+key, err)
 		}
 	}
 	return nil

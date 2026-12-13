@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import subprocess
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -43,6 +44,8 @@ class EnvironmentTest(unittest.TestCase):
         return ctx
 
     def run_command(self, *cmd, **kwargs):
+        if cmd == ("sudo", "-n", "-v"):
+            return SimpleNamespace(returncode=0)
         if cmd[0] == "adb":
             return SimpleNamespace(returncode=0, stdout="device" if cmd[-1] == "get-state" else "1")
         if cmd == ("ipconfig", "getifaddr", self.iface):
@@ -134,6 +137,32 @@ class EnvironmentTest(unittest.TestCase):
         stack.enter_context(patch("hil.context.run", side_effect=self.run_command))
         stack.enter_context(patch("hil.context.sp.run", return_value=SimpleNamespace(returncode=0)))
 
+    def test_sudo_refresh_runs_through_route_cleanup_and_stops(self):
+        ctx = self.context(SimpleNamespace(serial="offline-test"))
+        refreshed = Event()
+        calls = []
+
+        def validation(*cmd, **_):
+            self.assertEqual(cmd, ("sudo", "-n", "-v"))
+            calls.append(cmd)
+            if len(calls) > 1:
+                refreshed.set()
+
+        def rollback():
+            self.assertTrue(ctx.sudo_worker.is_alive())
+            self.assertTrue(refreshed.wait(1))
+            raise RuntimeError("route restoration failed")
+
+        ctx.close_routes = rollback
+        with patch("hil.context.sp.run", return_value=SimpleNamespace(returncode=0)) as sudo, \
+                patch("hil.context.run", side_effect=validation), patch("hil.context.SUDO_REFRESH_SECONDS", 0.01):
+            ctx.start_sudo()
+            with self.assertRaisesRegex(RuntimeError, "route restoration failed"):
+                ctx.close()
+            sudo.assert_called_once_with(["sudo", "-v"])
+        self.assertTrue(ctx.sudo_stop.is_set())
+        self.assertFalse(ctx.sudo_worker.is_alive())
+
     def run_main(self, *selection, scenario=None, settings=None):
         script = Path(__file__).resolve().parents[1] / "hil-regression.py"
         spec = importlib.util.spec_from_file_location("hil_regression", script)
@@ -181,9 +210,9 @@ class EnvironmentTest(unittest.TestCase):
                     ("discover", self.local), ("delete", self.lan["address"]),
                     ("cleanup", None), ("configure", None), ("start", None),
                 ])
-                # The second observation verifies the restored route still points to the protected Pixel.
-                self.assertEqual(self.events[-2:], [("discover", self.local), ("add", self.lan["address"])])
-                self.assertEqual(self.events.count(("discover", self.local)), 2)
+                # Route restoration verifies the original next hop without rediscovering the LAN.
+                self.assertEqual(self.events.count(("discover", self.local)), 1)
+                self.assertEqual(self.events[-1], ("add", self.lan["address"]))
                 self.assert_restored()
 
     def test_vpn_preflight_reuses_initial_discovery(self):

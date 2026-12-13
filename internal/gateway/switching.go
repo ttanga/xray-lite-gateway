@@ -61,10 +61,27 @@ func sameVPN(old, next Profiles) bool {
 }
 
 type vpnSwitchTiming struct {
-	StartedAt  time.Time  `json:"started_at"`
-	PreparedAt *time.Time `json:"prepared_at,omitempty"`
-	CutoverAt  *time.Time `json:"cutover_at,omitempty"`
-	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	StartedAt  time.Time        `json:"started_at"`
+	PreparedAt *time.Time       `json:"prepared_at,omitempty"`
+	CutoverAt  *time.Time       `json:"cutover_at,omitempty"`
+	FinishedAt *time.Time       `json:"finished_at,omitempty"`
+	PreparedMS *int64           `json:"prepared_ms,omitempty"`
+	CutoverMS  *int64           `json:"cutover_ms,omitempty"`
+	FinishedMS *int64           `json:"finished_ms,omitempty"`
+	Candidates []candidateCheck `json:"candidates,omitempty"`
+	CleanupErr string           `json:"cleanup_error,omitempty"`
+}
+
+func (t *vpnSwitchTiming) mark(at time.Time, stamp **time.Time, elapsed **int64) {
+	ms, utc := at.Sub(t.StartedAt).Milliseconds(), at.UTC()
+	*stamp, *elapsed = &utc, &ms
+}
+
+type candidateCheck struct {
+	Profile   string    `json:"profile"`
+	CheckedAt time.Time `json:"checked_at"`
+	LatencyMS int64     `json:"latency_ms"`
+	Outcome   string    `json:"outcome"`
 }
 
 type vpnSwitch struct {
@@ -79,8 +96,10 @@ type vpnSwitch struct {
 type vpnProbe struct {
 	at      time.Time
 	ms      int64
-	healthy bool
+	outcome string
 }
+
+func (p vpnProbe) healthy() bool { return p.outcome == "available" }
 
 type switchPreparation struct {
 	index  int
@@ -118,7 +137,7 @@ func (c *controller) applyProfiles(next Profiles) error {
 	}
 	sw.handlers = vpnHandlers{bank: 1 - c.handlers.bank, count: len(profiles)}
 	c.cancelHealthCheck()
-	c.switchTiming = &vpnSwitchTiming{StartedAt: time.Now().UTC()}
+	c.switchTiming = &vpnSwitchTiming{StartedAt: time.Now()}
 	c.switching = sw
 	x := xrayControl{c.xray, c.run}
 	go func() {
@@ -128,7 +147,7 @@ func (c *controller) applyProfiles(next Profiles) error {
 	return nil
 }
 
-var probeSwitchHTTPS = probeHTTPS
+var probeSwitchHTTPS = checkHTTPS
 
 func (x xrayControl) prepareVPN(ctx context.Context, h vpnHandlers, profiles []Profile) switchPreparation {
 	inbounds, outbounds := h.configs(x.run, profiles)
@@ -150,7 +169,7 @@ func (x xrayControl) prepareVPN(ctx context.Context, h vpnHandlers, profiles []P
 		_, err := x.call(callCtx, config, step.command, "stdin:")
 		cancel()
 		if err != nil {
-			return switchPreparation{err: errors.New(step.failure)}
+			return switchPreparation{err: xrayAPIError(step.failure, err)}
 		}
 	}
 	if ctx.Err() != nil {
@@ -166,7 +185,7 @@ func (x xrayControl) prepareVPN(ctx context.Context, h vpnHandlers, profiles []P
 	_, err = x.call(callCtx, nil, "statsquery", "-pattern", "outbound>>>"+h.prefix(), "-reset")
 	cancel()
 	if err != nil {
-		return switchPreparation{err: errors.New("cannot reset candidate VPN statistics")}
+		return switchPreparation{err: xrayAPIError("cannot reset candidate VPN statistics", err)}
 	}
 
 	// Check concurrently so a chain with many unreachable endpoints still
@@ -178,20 +197,20 @@ func (x xrayControl) prepareVPN(ctx context.Context, h vpnHandlers, profiles []P
 		results[i] = make(chan vpnProbe, 1)
 		go func(result chan<- vpnProbe, socket string) {
 			start := time.Now()
-			healthy := probeSwitchHTTPS(probeCtx, socket, healthURL, healthRoots())
+			outcome := probeSwitchHTTPS(probeCtx, socket, healthURL, healthRoots())
 			now := time.Now()
-			result <- vpnProbe{now.UTC(), max(1, now.Sub(start).Milliseconds()), healthy}
+			result <- vpnProbe{now.UTC(), max(1, now.Sub(start).Milliseconds()), outcome}
 		}(results[i], h.socket(x.run, i))
 	}
 	prepared := switchPreparation{index: -1}
 	for i, result := range results {
 		probe := <-result
 		prepared.probes = append(prepared.probes, probe)
-		if probe.healthy && ctx.Err() == nil {
+		if probe.healthy() && ctx.Err() == nil {
 			prepared.index = i
 			stop()
 			for _, pending := range results[i+1:] {
-				<-pending
+				prepared.probes = append(prepared.probes, <-pending)
 			}
 			break
 		}
@@ -204,8 +223,7 @@ func (x xrayControl) prepareVPN(ctx context.Context, h vpnHandlers, profiles []P
 
 func (c *controller) finishSwitch(sw *vpnSwitch, prepared switchPreparation) {
 	defer func() {
-		now := time.Now().UTC()
-		c.switchTiming.FinishedAt = &now
+		c.switchTiming.mark(time.Now(), &c.switchTiming.FinishedAt, &c.switchTiming.FinishedMS)
 		c.switching = nil
 	}()
 	x := xrayControl{c.xray, c.run}
@@ -217,14 +235,21 @@ func (c *controller) finishSwitch(sw *vpnSwitch, prepared switchPreparation) {
 		c.switchError = "VPN switch cancelled: Xray exited during preparation"
 		return
 	}
-	now := time.Now().UTC()
-	c.switchTiming.PreparedAt = &now
+	c.switchTiming.mark(time.Now(), &c.switchTiming.PreparedAt, &c.switchTiming.PreparedMS)
 	names := []string{sw.next.Active}
 	if sw.chain != nil {
 		names = sw.chain.names
 	}
+	checked := len(prepared.probes)
+	if prepared.index >= 0 && prepared.err == nil {
+		checked = prepared.index + 1
+	}
 	for i, probe := range prepared.probes {
-		c.countCheck(names[i], probe.healthy, probe.ms)
+		c.switchTiming.Candidates = append(c.switchTiming.Candidates,
+			candidateCheck{names[i], probe.at, probe.ms, probe.outcome})
+		if i < checked {
+			c.countCheck(names[i], probe.healthy(), probe.ms)
+		}
 	}
 	err := prepared.err
 	if c.report().State != "running" && err == nil {
@@ -233,19 +258,19 @@ func (c *controller) finishSwitch(sw *vpnSwitch, prepared switchPreparation) {
 	retired := sw.handlers
 	if err == nil {
 		err = x.applyRoute(sw.handlers.rules(prepared.index))
-		cutover := time.Now().UTC()
+		cutover := time.Now()
 		if err == nil {
 			err = c.saveProfiles(sw.next)
 		}
 		if err == nil {
-			c.switchTiming.CutoverAt = &cutover
+			c.switchTiming.mark(cutover, &c.switchTiming.CutoverAt, &c.switchTiming.CutoverMS)
 			retired = c.handlers
 			c.handlers, c.chain = sw.handlers, sw.chain
 			c.runningProfile = sw.next.Active
 			if chain := sw.chain; chain != nil {
-				for i, probe := range prepared.probes {
-					c.recordHealth(probe.at, i, "candidate", probe.healthy)
-					if probe.healthy {
+				for i, probe := range prepared.probes[:checked] {
+					c.recordHealth(probe.at, i, "candidate", probe.healthy())
+					if probe.healthy() {
 						chain.latencyMS[i] = probe.ms
 					}
 				}
@@ -275,6 +300,9 @@ func (c *controller) cleanupSwitch() bool {
 	}
 	x := xrayControl{c.xray, c.run}
 	if err := x.removeVPN(c.retired); err != nil {
+		if c.switchTiming != nil {
+			c.switchTiming.CleanupErr = errorText(err)
+		}
 		if c.switchError == "" {
 			c.switchError = "VPN switch completed; retrying cleanup of unused Xray handlers"
 		}
@@ -292,8 +320,7 @@ func (c *controller) cancelSwitch() {
 		sw.cancel()
 		<-sw.result
 		c.switching = nil
-		now := time.Now().UTC()
-		c.switchTiming.FinishedAt = &now
+		c.switchTiming.mark(time.Now(), &c.switchTiming.FinishedAt, &c.switchTiming.FinishedMS)
 		c.switchError = "VPN switch cancelled"
 	}
 }

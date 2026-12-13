@@ -5,7 +5,7 @@ from statistics import mean
 import time
 
 from hil.context import require
-from hil.tests.vpn_switching import LANProbes, prepare_running, verify_running
+from hil.tests.vpn_switching import LANProbes, generator_failed, observed_egress, prepare_running, verify_running
 from hil.vpn_chain import check_guards, require_pid
 from hil.vpn_session import Selection
 
@@ -24,10 +24,10 @@ def summarize(samples, expected_egress):
     latencies = []
     unexpected_ips = set()
     longest_failure_run = failure_run = 0
-    for sample in sorted(samples, key=lambda sample: sample.start):
-        unexpected = sample.egress is not None and sample.egress != expected_egress
-        if unexpected:
-            unexpected_ips.add(sample.egress)
+    requests = [sample for sample in samples if not generator_failed(sample)]
+    for sample in sorted(requests, key=lambda sample: sample.start):
+        unexpected = observed_egress(sample) - {expected_egress}
+        unexpected_ips.update(unexpected)
         if sample.error or unexpected:
             failure_run += 1
             longest_failure_run = max(longest_failure_run, failure_run)
@@ -37,11 +37,12 @@ def summarize(samples, expected_egress):
 
     latencies.sort()
     successes = len(latencies)
-    failures = len(samples) - successes
+    failures = len(requests) - successes
     return {
         "successful_requests": successes,
         "failed_requests": failures,
-        "error_percent": 100 * failures / len(samples) if samples else None,
+        "error_percent": 100 * failures / len(requests) if requests else None,
+        "probe_generator_errors": len(samples) - len(requests),
         "mean_ms": mean(latencies) if successes else None,
         "p95_ms": latencies[math.ceil(0.95 * successes) - 1] if successes else None,
         "p99_ms": latencies[math.ceil(0.99 * successes) - 1] if successes else None,
@@ -84,6 +85,8 @@ def measure(ctx, selection, endpoint, pid):
         "xray_pid": pid,
         "protocols": reports,
     }), flush=True)
+    require(not any(generator_failed(s) for s in observed),
+            "INCONCLUSIVE: probe generator failed during baseline")
     return reports["TCP"]["unexpected_egress_ips"]
 
 

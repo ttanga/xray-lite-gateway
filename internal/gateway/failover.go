@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
@@ -417,6 +418,11 @@ var healthRoots = sync.OnceValue(func() *x509.CertPool {
 })
 
 func probeHTTPS(ctx context.Context, socket, target string, roots *x509.CertPool) bool {
+	return checkHTTPS(ctx, socket, target, roots) == "available"
+}
+
+// Report fixed categories only. Proxy errors can contain endpoint information.
+func checkHTTPS(ctx context.Context, socket, target string, roots *x509.CertPool) string {
 	dialer := net.Dialer{}
 	transport := &http.Transport{
 		Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: "localhost"}),
@@ -443,14 +449,24 @@ func probeHTTPS(ctx context.Context, socket, target string, roots *x509.CertPool
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return false
+		return "invalid request"
 	}
 	response, err := client.Do(req)
 	if err != nil {
-		return false
+		switch {
+		case errors.Is(ctx.Err(), context.Canceled):
+			return "cancelled"
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			return "deadline exceeded"
+		default:
+			return "proxy or TLS error"
+		}
 	}
 	response.Body.Close()
-	return response.StatusCode == http.StatusNoContent
+	if response.StatusCode != http.StatusNoContent {
+		return fmt.Sprintf("unexpected HTTP %d", response.StatusCode)
+	}
+	return "available"
 }
 
 func (c *controller) recordHealth(now time.Time, index int, kind string, healthy bool) {

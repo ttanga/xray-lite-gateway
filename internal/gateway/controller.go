@@ -488,6 +488,7 @@ func (c *controller) report() status {
 	s.Switching, s.SwitchError = c.switching != nil, c.switchError
 	if c.switchTiming != nil {
 		timing := *c.switchTiming
+		timing.StartedAt = timing.StartedAt.UTC()
 		s.SwitchTiming = &timing
 	}
 	s.SwitchCleanup = c.retired.count > 0

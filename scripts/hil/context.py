@@ -8,10 +8,12 @@ import shlex
 import signal
 import subprocess as sp
 import sys
+from threading import Event, Thread
 import time
 
 _interrupts_deferred = False
 LAN_CHANGE_REJECTED = "remove the client route and use cleanup before changing LAN settings"
+SUDO_REFRESH_SECONDS = 30
 
 def require(ok, msg):
     if not ok:
@@ -64,6 +66,7 @@ class Context:
         ctx.owned = False
         ctx.route_prepared = False
         ctx.hop = ctx.iface = ""
+        ctx.local = None
         ctx.default = None
         ctx.original_intent = None
         ctx.original_lan = ctx.original_route = None
@@ -71,6 +74,37 @@ class Context:
         ctx.scenario = "environment"
         ctx.vpn_chain = ctx.vpn_session = None
         ctx.vpn_fault = None
+        ctx.sudo_stop = Event()
+        ctx.sudo_worker = None
+        ctx.sudo_error = None
+
+    def start_sudo(ctx):
+        # sudo may scope its timestamp to the terminal or parent PID. Invoke
+        # every validation from the same process as the privileged commands.
+        def refresh():
+            while not ctx.sudo_stop.wait(SUDO_REFRESH_SECONDS):
+                try:
+                    run("sudo", "-n", "-v", timeout=5)
+                except (RuntimeError, OSError, sp.TimeoutExpired):
+                    if ctx.sudo_error is None:
+                        ctx.sudo_error = "HIL sudo credential refresh failed"
+                        print(ctx.sudo_error, file=sys.stderr, flush=True)
+
+        with defer_interrupts():
+            require(sp.run(["sudo", "-v"]).returncode == 0, "INVALID: sudo")
+            run("sudo", "-n", "-v", timeout=5)
+            worker = Thread(target=refresh, name="hil-sudo", daemon=True)
+            worker.start()
+            ctx.sudo_worker = worker
+
+    def check_sudo(ctx):
+        require(ctx.sudo_error is None, ctx.sudo_error)
+
+    def stop_sudo(ctx):
+        if ctx.sudo_worker is not None:
+            ctx.sudo_stop.set()
+            ctx.sudo_worker.join()
+        ctx.check_sudo()
 
     def default_route(ctx):
         out = run("route", "-n", "get", "-inet", "default").stdout
@@ -82,15 +116,18 @@ class Context:
         for address, key in ((ctx.local, "source"), (ctx.target, "destination")):
             require(ipaddress.ip_address(address) in ipaddress.ip_network(lan.get(key) or "0.0.0.0/0", strict=False), "INVALID: address outside " + key)
 
-    def observe_network(ctx):
-        gateway, iface = ctx.default_route()
-        require(ipv4_or_none(gateway) and iface, "INVALID: no Mac IPv4 default route")
-        local = ipaddress.IPv4Address(run("ipconfig", "getifaddr", iface).stdout.strip())
+    def pixel_peer(ctx, local):
         peer = ctx.root(f"ip -4 route get {local}").partition("\n")[0]
         device = re.search(r"\bdev ([\w.-]+)(?:\s|$)", peer, re.ASCII)
         source = re.search(r"\bsrc ([0-9.]+)\b", peer)
         require(device and source and "via" not in peer.split(), "INVALID: Mac is not on-link from Pixel")
-        device, hop = device[1], ipaddress.IPv4Address(source[1])
+        return device[1], ipaddress.IPv4Address(source[1])
+
+    def observe_network(ctx):
+        gateway, iface = ctx.default_route()
+        require(ipv4_or_none(gateway) and iface, "INVALID: no Mac IPv4 default route")
+        local = ipaddress.IPv4Address(run("ipconfig", "getifaddr", iface).stdout.strip())
+        device, hop = ctx.pixel_peer(local)
         upstreams = set(re.findall(r"^default via ([0-9.]+) dev " + re.escape(device) + r"(?:\s|$)",
                                   ctx.root("ip -4 route show table all"), re.M))
         require(len(upstreams) == 1, "INVALID: expected one IPv4 upstream on Pixel LAN")
@@ -135,7 +172,7 @@ class Context:
             chain.verify_controller(s)
         if chain or primary:
             VPNFirewall(ctx).verify_absent()
-        require(sp.run(["sudo", "-v"]).returncode == 0, "INVALID: sudo")
+        ctx.start_sudo()
         current = ctx.refresh_environment(s, disable_autostart=True)
         if chain:
             chain = ctx.a.vpn_chain
@@ -194,6 +231,7 @@ class Context:
             ctx.original_intent = status["desired_running"], settings["autostart"]
             ctx.original_lan = settings["lan"].copy()
             ctx.original_guards = status["guard_ipv4"] or status["guard_ipv6"]
+        ctx.local = local
         with defer_interrupts():
             previous = (ctx.hop or saved.get("address"), ctx.iface or iface)
             if changed:
@@ -202,7 +240,7 @@ class Context:
                 # At startup the controller's saved plan can still identify
                 # the old Pixel next hop even when LAN settings need no edit.
                 ctx.detach_test_route({previous})
-            ctx.default, ctx.local, ctx.observed_lan = default, local, observed
+            ctx.default, ctx.observed_lan = default, observed
             ctx.hop, ctx.iface = hop, iface
             # Startup and explicit network recovery can require a new host route.
             ctx.route_prepared = False
@@ -244,14 +282,22 @@ class Context:
             source.preflight(ctx, status)
             session = VPNSession.begin(ctx, source, status, switching=True)
             ctx.vpn_session, ctx.vpn_fault = session, session.firewall
+        def restore():
+            with defer_interrupts():
+                session.close()
+                ctx.vpn_session = ctx.vpn_fault = ctx.vpn_chain = None
         try:
             ctx.configure_autostart(False)
             session.prepare(source)
             yield session
-        finally:
-            with defer_interrupts():
-                session.close()
-                ctx.vpn_session = ctx.vpn_fault = None
+        except (Exception, KeyboardInterrupt) as error:
+            try:
+                restore()
+            except (Exception, KeyboardInterrupt) as cleanup_error:
+                raise RuntimeError(f"{error}\nScenario rollback: {cleanup_error}") from error
+            raise
+        else:
+            restore()
 
     def prepare_test_route(ctx, status=None, *, start=True):
         return ctx.refresh_route(status, phase="baseline", start=start)
@@ -268,6 +314,7 @@ class Context:
         elif not ctx.vpn_session:
             actions.append(ctx.restore_intent)
         actions.append(ctx.close_routes)
+        actions.append(ctx.stop_sudo)
         for action in actions:
             try:
                 action()
@@ -348,10 +395,11 @@ class Context:
             route = ctx.route()
             if not (ctx.is_test_host_route(route) and (route["gateway"], route["interface"]) == (hop, iface)):
                 s = ctx.xl("status")
-                default, _, lan = ctx.observe_network()
+                default = ctx.default_route()
+                interface, address = ctx.pixel_peer(ctx.local)
                 require(s["settings"]["lan"] == ctx.original_lan and s["guard_ipv4"] and s["guard_ipv6"]
-                        and (s.get("lan") or {}).get("interface") == lan["interface"]
-                        and (lan["address"], default[1]) == (hop, iface),
+                        and (s.get("lan") or {}).get("interface") == interface
+                        and (str(address), default[1]) == (hop, iface),
                         "RESTORE: original host route no longer points to the protected Pixel")
                 ctx.hop, ctx.iface = hop, iface
                 ctx.prepare("restore")
@@ -510,7 +558,7 @@ class Context:
             ("TCP", ("curl", "-q", "--noproxy", "*", "-4sS", "--max-time", "5", "--write-out",
                      "\nHIL_CURL %{http_code} %{time_connect} %{time_appconnect} %{time_total}",
                      "https://" + ctx.target + "/cdn-cgi/trace"), ctx.tcp_result),
-            ("UDP", ("dig", "@" + ctx.target, "example.com", "A", "+notcp", "+ignore",
+            ("UDP", ("env", "-u", "HOME", "dig", "-4", "@" + ctx.target, "example.com", "A", "+notcp", "+ignore",
                      "+time=3", "+tries=1", "+short"), ctx.udp_result),
         )
         egress = None

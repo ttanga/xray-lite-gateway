@@ -71,11 +71,15 @@ def main():
     p.add_argument("--egress")
     p.add_argument("--dns")
     p.add_argument("--disruptive", action="store_true")
+    p.add_argument("--switch-repetitions", type=int, default=1,
+                   help="number of alternating switches in vpn_switch_chain_to_chain")
     p.add_argument("--recover-vpn-chain", type=Path, metavar="JOURNAL",
                    help="finish a recorded VPN rollback without running scenarios")
     a = p.parse_args()
+    if a.switch_repetitions < 1:
+        p.error("--switch-repetitions must be positive")
     if a.recover_vpn_chain:
-        if a.list or a.only or a.group or a.all or a.exclude or a.mode != "full":
+        if a.list or a.only or a.group or a.all or a.exclude or a.mode != "full" or a.switch_repetitions != 1:
             p.error("--recover-vpn-chain must be used without scenario selection")
         return recover(a)
     ordered = sorted(tests.values(), key=lambda t: (t.ORDER, t.NAME))
@@ -147,6 +151,7 @@ def main():
                 status_print("SKIP", stage, "(vpn_chain config required)", flush=True)
                 skipped += 1
                 continue
+            ctx.check_sudo()
             start = time.monotonic()
             ctx.scenario = stage
             status_print("START", stage, flush=True)
@@ -158,6 +163,7 @@ def main():
             if t.NEEDS_ROUTE and t.NAME != "baseline":
                 ctx.traffic(phase="baseline")
             t.run_test(ctx)
+            ctx.check_sudo()
             status_print("PASS", stage, f"{time.monotonic()-start:.1f}s", flush=True)
             passed += 1
     except (Exception, KeyboardInterrupt) as e:
