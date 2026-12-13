@@ -473,11 +473,104 @@ class TrafficTest(unittest.TestCase):
         self.ctx.hop, self.ctx.iface = "192.0.2.1", "en0"
         self.route = {"gateway": self.ctx.hop, "interface": self.ctx.iface}
         self.ctx.route = Mock(return_value=self.route)
-        self.ctx.xl = Mock(return_value={})
+        self.ready = {"state": "running", "xray_pid": 42, **dict.fromkeys(
+            ("guard_ipv4", "guard_ipv6", "listener_guard", "capture", "policy_routing", "listeners"), True)}
+        self.ctx.xl = Mock(return_value=self.ready)
+        self.tcp_ok = SimpleNamespace(returncode=0, stdout="ip=198.51.100.4\n\nHIL_CURL 200 0.02 0.04 0.05", stderr="")
+        self.udp_ok = SimpleNamespace(returncode=0, stdout="192.0.2.8\n", stderr="")
+        self.tcp_timeout = SimpleNamespace(returncode=28, stdout="\nHIL_CURL 000 0.00 0.00 5.00", stderr="")
+        self.udp_timeout = SimpleNamespace(returncode=9, stdout=";; no servers could be reached", stderr="")
+
+    def test_twenty_requests_per_protocol_and_timeout_limits(self):
+        cases = (((), None), ((3,), None), ((3, 9), None),
+                 ((3, 4), "consecutive timeouts"), ((3, 9, 16), "exceeded the timeout budget"))
+        for protocol in ("TCP", "UDP"):
+            for missing, error in cases:
+                with self.subTest(protocol=protocol, missing=missing):
+                    tcp = [self.tcp_timeout if protocol == "TCP" and i in missing else self.tcp_ok for i in range(20)]
+                    udp = [self.udp_timeout if protocol == "UDP" and i in missing else self.udp_ok for i in range(20)]
+                    with patch("hil.context.run", side_effect=[self.tcp_ok, self.udp_ok, *tcp, *udp]) as probe, \
+                            redirect_stdout(io.StringIO()) as log:
+                        if error:
+                            with self.assertRaisesRegex(RuntimeError, f"{protocol} .*{error}"):
+                                self.ctx.traffic()
+                        else:
+                            self.ctx.traffic()
+                    self.assertEqual([call.args[0] for call in probe.call_args_list],
+                                     ["curl", "env"] + ["curl"] * 20 + ["env"] * 20)
+                    tcp_stats, udp_stats = log.getvalue().splitlines()
+                    checked, other = (tcp_stats, udp_stats) if protocol == "TCP" else (udp_stats, tcp_stats)
+                    self.assertIn(f"requests=20 successes={20 - len(missing)} timeouts={len(missing)} "
+                                  f"loss={5 * len(missing):.1f}%", checked)
+                    streak = 2 if missing == (3, 4) else int(bool(missing))
+                    self.assertIn(f"max_consecutive_timeouts={streak}", checked)
+                    self.assertIn("requests=20 successes=20 timeouts=0 loss=0.0%", other)
+                    self.assertIn("recovery_timeouts=0", checked)
+
+    def test_recovery_timeouts_are_separate_from_measured_losses(self):
+        now = 0
+        responses = iter([(self.tcp_timeout, 5), (self.tcp_ok, 0.25),
+                          (self.udp_timeout, 3), (self.udp_ok, 0.25)] +
+                         [(self.tcp_ok, 0.25)] * 20 + [(self.udp_ok, 0.25)] * 20)
+
+        def run_probe(*args, **kwargs):
+            nonlocal now
+            result, duration = next(responses)
+            now += duration
+            return result
+
+        with patch("hil.context.run", side_effect=run_probe), patch("hil.context.time.monotonic", lambda: now), \
+                redirect_stdout(io.StringIO()) as log:
+            self.ctx.traffic()
+        tcp, udp = log.getvalue().splitlines()
+        for report, elapsed in ((tcp, 5.25), (udp, 3.25)):
+            self.assertIn("requests=20 successes=20 timeouts=0 loss=0.0%", report)
+            self.assertIn(f"recovery={elapsed:.3f}s recovery_timeouts=1", report)
+
+    def test_each_recovery_window_expires_without_starting_measurement(self):
+        for protocol, timeouts, last_budget in (("TCP", 2, 5), ("UDP", 4, 1)):
+            with self.subTest(protocol=protocol):
+                now = 0
+
+                def run_probe(*args, timeout, **kwargs):
+                    nonlocal now
+                    if protocol == "UDP" and args[0] == "curl":
+                        now += 0.25
+                        return self.tcp_ok
+                    duration = 5 if protocol == "TCP" else 3
+                    now += min(timeout, duration)
+                    if timeout < duration:
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    return self.tcp_timeout if protocol == "TCP" else self.udp_timeout
+
+                with patch("hil.context.run", side_effect=run_probe) as probe, \
+                        patch("hil.context.time.monotonic", lambda: now), redirect_stdout(io.StringIO()) as log, \
+                        self.assertRaisesRegex(RuntimeError, f"{protocol}.*recovery window expired"):
+                    self.ctx.traffic()
+                self.assertEqual(probe.call_count, timeouts + int(protocol == "UDP"))
+                self.assertEqual(probe.call_args.kwargs["timeout"], last_budget)
+                report = next(line for line in log.getvalue().splitlines() if f" {protocol} " in line)
+                self.assertIn("requests=0", report)
+                self.assertIn(f"recovery=failed@10.000s recovery_timeouts={timeouts}", report)
+
+    def test_protection_loss_stops_on_first_timeout(self):
+        self.ctx.xl.side_effect = [self.ready, self.ready | {"guard_ipv6": False}]
+        with patch("hil.context.run", return_value=self.tcp_timeout) as probe, redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(RuntimeError, "LAN protection is not ready"):
+            self.ctx.traffic()
+        probe.assert_called_once()
+
+    def test_wrong_egress_in_timed_out_request_stops_the_series(self):
+        wrong = SimpleNamespace(returncode=28, stdout="ip=198.51.100.5\n\nHIL_CURL 200 0.02 0.04 5.00", stderr="")
+        with patch("hil.context.run", side_effect=[self.tcp_ok, self.udp_ok, wrong]) as probe, \
+                redirect_stdout(io.StringIO()) as log, redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(RuntimeError, "wrong egress IP"):
+            self.ctx.traffic()
+        self.assertEqual(probe.call_count, 3)
+        self.assertIn("TCP requests=1 successes=0 timeouts=0", log.getvalue())
 
     def test_tcp_failure_categories_and_metrics(self):
         cases = (
-            (28, "000", "", "TCP timeout"),
             (60, "000", "", "TLS error"),
             (0, "503", "", "HTTP error"),
             (0, "200", "ip=198.51.100.5\n", "wrong egress IP"),
@@ -488,6 +581,7 @@ class TrafficTest(unittest.TestCase):
                                          stdout=body + f"\nHIL_CURL {status} 0.020000 0.040000 0.050000",
                                          stderr="curl: test network error\nAuthorization: Bearer secret")
                 with patch("hil.context.run", return_value=result), redirect_stderr(io.StringIO()), \
+                     redirect_stdout(io.StringIO()), \
                      self.assertRaisesRegex(RuntimeError, reason) as raised:
                     self.ctx.traffic(phase="baseline")
                 error = str(raised.exception)
@@ -501,7 +595,7 @@ class TrafficTest(unittest.TestCase):
         self.ctx.scenario = "reboot_stopped"
         checked = "2026-12-12T12:00:00Z"
         event = {"time": checked, "chain": "home", "profile": "backup", "reason": "failover"}
-        self.ctx.xl.return_value = {
+        diagnostic_status = {
             "state": "running", "active_chain": "home", "running_chain": "home", "running_profile": "backup",
             "chains": {"home": ["primary", "backup"]}, "profile_health": {"primary": "unavailable"},
             "profile_checked": {"primary": checked}, "profile_probe_kinds": {"primary": "candidate"},
@@ -513,8 +607,9 @@ class TrafficTest(unittest.TestCase):
         for status_error in (None, RuntimeError("private-error")):
             with self.subTest(status_error=bool(status_error)):
                 self.ctx.xl.reset_mock(side_effect=True)
-                self.ctx.xl.side_effect = status_error
+                self.ctx.xl.side_effect = [self.ready, status_error or diagnostic_status]
                 with patch("hil.context.run", return_value=result) as probe, redirect_stderr(io.StringIO()) as log, \
+                     redirect_stdout(io.StringIO()), \
                      self.assertRaisesRegex(RuntimeError, "wrong egress IP"):
                     self.ctx.traffic()
                 log = log.getvalue()
@@ -522,7 +617,7 @@ class TrafficTest(unittest.TestCase):
                 self.assertNotIn("private-", log)
                 snapshot = json.loads(log.split(" ", 1)[1])
                 self.assertEqual((snapshot["scenario"], snapshot["phase"]), ("reboot_stopped", "recovered"))
-                self.ctx.xl.assert_called_once_with("status")
+                self.assertEqual([entry.args for entry in self.ctx.xl.call_args_list], [("status",), ("status",)])
                 probe.assert_called_once()
                 if status_error:
                     self.assertEqual(snapshot["status_error"], "RuntimeError")
@@ -536,7 +631,8 @@ class TrafficTest(unittest.TestCase):
     def test_route_change_after_probe_retains_probe_details(self):
         self.ctx.route.side_effect = [self.route, {"gateway": "192.0.2.2", "interface": "en1"}]
         result = SimpleNamespace(returncode=0, stdout="ip=198.51.100.4\n\nHIL_CURL 200 0.02 0.04 0.05", stderr="")
-        with patch("hil.context.run", return_value=result), self.assertRaisesRegex(RuntimeError, "wrong test route") as raised:
+        with patch("hil.context.run", return_value=result), redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(RuntimeError, "wrong test route") as raised:
             self.ctx.traffic()
         for detail in ("expected next hop=192.0.2.1", "actual next hop=192.0.2.2", "expected interface=en0",
                        "actual interface=en1", "actual egress IP=198.51.100.4", "exit=0"):
@@ -545,27 +641,28 @@ class TrafficTest(unittest.TestCase):
     def test_dns_errors_and_strict_kill_switch_probes(self):
         tcp = SimpleNamespace(returncode=0, stdout="ip=198.51.100.4\n\nHIL_CURL 200 0.02 0.04 0.05", stderr="")
         tcp_timeout = SimpleNamespace(returncode=28, stdout="\nHIL_CURL 000 0.00 0.00 5.00", stderr="")
-        dns_timeout = SimpleNamespace(returncode=9, stdout=";; no servers could be reached", stderr="")
+        dns_timeout = self.udp_timeout
         dns_wrong = SimpleNamespace(returncode=0, stdout="192.0.2.9\n", stderr="")
         cases = (
-            (False, (tcp, dns_timeout), "DNS timeout"),
             (False, (tcp, dns_wrong), "wrong DNS answer"),
             (True, (tcp_timeout, dns_wrong), "unexpected DNS response with Kill Switch active"),
             (True, (tcp,), "unexpected TCP response with Kill Switch active"),
         )
         for blocked, results, reason in cases:
             with self.subTest(reason=reason):
-                with patch("hil.context.run", side_effect=results), self.assertRaisesRegex(RuntimeError, reason) as raised:
+                with patch("hil.context.run", side_effect=results) as probe, redirect_stdout(io.StringIO()), \
+                        self.assertRaisesRegex(RuntimeError, reason) as raised:
                     self.ctx.traffic(blocked)
+                self.assertEqual(probe.call_count, len(results))
                 if reason != cases[-1][2]:
                     self.assertIn("expected DNS=192.0.2.8", str(raised.exception))
-                    expected = "unavailable" if "timeout" in reason else "192.0.2.9"
-                    self.assertIn(f"actual DNS={expected}", str(raised.exception))
-        with patch("hil.context.run", side_effect=(tcp_timeout, dns_timeout)):
+                    self.assertIn("actual DNS=192.0.2.9", str(raised.exception))
+        self.ctx.xl.reset_mock()
+        with patch("hil.context.run", side_effect=(tcp_timeout, dns_timeout)) as probe, \
+                redirect_stdout(io.StringIO()) as log:
             self.ctx.traffic(blocked=True)
-        dns_ok = SimpleNamespace(returncode=0, stdout="192.0.2.8\n", stderr="")
-        with patch("hil.context.run", side_effect=(tcp, dns_ok)):
-            self.ctx.traffic()
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(log.getvalue(), "")
         self.ctx.xl.assert_not_called()
 
     def test_low_latency_respects_saved_value_and_stopped_gateway(self):

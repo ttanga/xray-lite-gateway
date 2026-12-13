@@ -14,6 +14,9 @@ import time
 _interrupts_deferred = False
 LAN_CHANGE_REJECTED = "remove the client route and use cleanup before changing LAN settings"
 SUDO_REFRESH_SECONDS = 30
+TRAFFIC_RECOVERY_SECONDS = 10
+TRAFFIC_REQUESTS = 20
+TRAFFIC_TIMEOUT_BUDGET = 2
 
 def require(ok, msg):
     if not ok:
@@ -561,25 +564,120 @@ class Context:
             ("UDP", ("env", "-u", "HOME", "dig", "-4", "@" + ctx.target, "example.com", "A", "+notcp", "+ignore",
                      "+time=3", "+tries=1", "+short"), ctx.udp_result),
         )
+        timeout_reason = {"TCP": "TCP timeout", "UDP": "DNS timeout"}
+        stats = {protocol: {"requests": 0, "successes": 0, "timeouts": 0, "max_streak": 0,
+                            "recovery_timeouts": 0, "recovery": "n/a"} for protocol, _, _ in probes}
         egress = None
-        for protocol, command, interpret in probes:
-            details = {"actual egress IP": egress, "expected egress IP": expected_egress or ctx.a.egress}
-            ctx.verify_probe_route(phase, protocol, details)
+        expected = expected_egress or ctx.a.egress
+
+        def probe(protocol, command, interpret, deadline=None):
+            nonlocal egress
+            details = {"actual egress IP": egress, "expected egress IP": expected}
+            route = ctx.verify_probe_route(phase, protocol, details)
             start = time.monotonic()
+            options = {"timeout": deadline - start} if deadline is not None else {}
+            if deadline is not None and start >= deadline:
+                ctx.traffic_failure(phase, protocol, "recovery window expired", route, details)
+            if not blocked and deadline is None:
+                stats[protocol]["requests"] += 1
+            hit_deadline = False
             try:
-                result = run(*command, check=False)
+                result = run(*command, check=False, **options)
             except (OSError, sp.TimeoutExpired) as e:
-                details["elapsed"] = f"{time.monotonic() - start:.3f}s"
-                route = ctx.verify_probe_route(phase, protocol, details)
-                ctx.traffic_failure(phase, protocol, "probe could not complete", route, details, str(e))
-            details.update({"exit": result.returncode, "elapsed": f"{time.monotonic() - start:.3f}s"})
+                if deadline is None or not isinstance(e, sp.TimeoutExpired):
+                    details["elapsed"] = f"{time.monotonic() - start:.3f}s"
+                    route = ctx.verify_probe_route(phase, protocol, details)
+                    ctx.traffic_failure(phase, protocol, "probe could not complete", route, details, str(e))
+                # A capped subprocess can still have returned evidence of a wrong response.
+                hit_deadline = True
+                result = sp.CompletedProcess(command, 28 if protocol == "TCP" else 9,
+                                             (e.stdout or b"").decode(errors="replace"),
+                                             (e.stderr or b"").decode(errors="replace"))
+            details.update({"exit": None if hit_deadline else result.returncode,
+                            "elapsed": f"{time.monotonic() - start:.3f}s"})
             reason = interpret(result, blocked, details)
             route = ctx.verify_probe_route(phase, protocol, details)
+            if not blocked:
+                if protocol == "TCP" and details["actual egress IP"] and details["actual egress IP"] != expected:
+                    reason = "wrong egress IP"
+                elif protocol == "TCP" and (http := details.get("HTTP")) and not http.startswith("2"):
+                    reason = "HTTP error"
+                elif protocol == "UDP" and (hit_deadline or reason == "DNS timeout"):
+                    answers = details.get("actual DNS")
+                    reason = ("wrong DNS answer" if answers and set(answers.split(",")) != set(ctx.a.dns.split(","))
+                              else "DNS timeout")
             if reason == "wrong egress IP":
                 ctx.report_egress_failure(phase)
-            if reason:
+            if reason and (blocked or reason != timeout_reason[protocol]):
                 ctx.traffic_failure(phase, protocol, reason, route, details)
-            egress = details["actual egress IP"]
+            if reason is None:
+                egress = details["actual egress IP"]
+            return reason, route, details
+
+        if blocked:
+            for protocol, command, interpret in probes:
+                probe(protocol, command, interpret)
+            return
+
+        def check_protection():
+            status = ctx.xl("status")
+            require(status.get("state") == "running" and status.get("xray_pid")
+                    and all(status.get(key) for key in ("guard_ipv4", "guard_ipv6", "listener_guard",
+                                                        "capture", "policy_routing", "listeners")),
+                    f"FAIL: {ctx.scenario}/{phase} Gateway or LAN protection is not ready")
+
+        try:
+            check_protection()
+            for protocol, command, interpret in probes:
+                counts = stats[protocol]
+                start = time.monotonic()
+                deadline = start + TRAFFIC_RECOVERY_SECONDS
+                recovered = False
+                try:
+                    while True:
+                        reason, route, details = probe(protocol, command, interpret, deadline)
+                        if reason:
+                            counts["recovery_timeouts"] += 1
+                        now = time.monotonic()
+                        if now > deadline or (reason and now == deadline):
+                            cause = f"{reason}: " if reason else ""
+                            ctx.traffic_failure(phase, protocol, cause + "recovery window expired", route, details)
+                        if reason is None:
+                            recovered = True
+                            break
+                        check_protection()
+                finally:
+                    elapsed = time.monotonic() - start
+                    counts["recovery"] = f"{elapsed:.3f}s" if recovered else f"failed@{elapsed:.3f}s"
+
+            failures = []
+            for protocol, command, interpret in probes:
+                counts = stats[protocol]
+                streak = 0
+                for _ in range(TRAFFIC_REQUESTS):
+                    reason, _, _ = probe(protocol, command, interpret)
+                    if reason is None:
+                        counts["successes"] += 1
+                        streak = 0
+                    else:
+                        counts["timeouts"] += 1
+                        streak += 1
+                        counts["max_streak"] = max(counts["max_streak"], streak)
+                        check_protection()
+                if counts["max_streak"] >= 2:
+                    failures.append(f"{protocol} had {counts['max_streak']} consecutive timeouts")
+                if counts["timeouts"] > TRAFFIC_TIMEOUT_BUDGET:
+                    failures.append(f"{protocol} exceeded the timeout budget ({counts['timeouts']}/{TRAFFIC_REQUESTS})")
+            check_protection()
+            require(not failures, f"FAIL: {ctx.scenario}/{phase} " + ", ".join(failures))
+        finally:
+            for protocol, counts in stats.items():
+                requests, timeouts = counts["requests"], counts["timeouts"]
+                loss = f"{100 * timeouts / requests:.1f}%" if requests else "n/a"
+                print(f"HIL_TRAFFIC {ctx.scenario}/{phase} {protocol} requests={requests} "
+                      f"successes={counts['successes']} timeouts={timeouts} loss={loss} "
+                      f"max_consecutive_timeouts={counts['max_streak']} recovery={counts['recovery']} "
+                      f"recovery_timeouts={counts['recovery_timeouts']}", flush=True)
 
     def tcp_result(ctx, result, blocked, details):
         body, separator, metrics = result.stdout.rpartition("\nHIL_CURL ")
