@@ -106,6 +106,21 @@ class LANProbes:
         with self.lock:
             return sorted(self.samples, key=lambda s: s.start)
 
+    def finish_measurement(self):
+        """Drain in-flight probes, then collect one bounded tail if needed."""
+        self.stop.set()
+        self.worker.join()
+        if not needs_tail_confirmation(self.read()):
+            return
+        self.stop.clear()
+        self.worker = Thread(target=self.collect)
+        self.worker.start()
+        try:
+            time.sleep(HOLD)
+        finally:
+            self.stop.set()
+            self.worker.join()
+
     def collect(self):
         slots = {protocol: BoundedSemaphore(8) for protocol in ("TCP", "UDP")}
         with ThreadPoolExecutor(max_workers=16) as pool, ThreadPoolExecutor(max_workers=2) as control:
@@ -277,6 +292,18 @@ def failure_runs(samples):
         yield run, max(sample.end for sample in run) - samples[max(0, first - 1)].start, False
 
 
+def needs_tail_confirmation(samples):
+    """Only extend a measurement with an unresolved trailing network timeout."""
+    if any(generator_failed(s) for s in samples):
+        return False
+    for protocol in ("TCP", "UDP"):
+        lane = sorted((s for s in samples if s.protocol == protocol), key=lambda s: s.start)
+        if (len(lane) >= 2 and not lane[-2].error
+                and lane[-1].error in ("TCP timeout", "DNS timeout")):
+            return True
+    return False
+
+
 def verify_failures(protocol, samples, cutover):
     generator_error = next((s.error for s in samples if generator_failed(s)), None)
     require(not generator_error, f"INCONCLUSIVE: {generator_error}")
@@ -418,6 +445,7 @@ def exercise(ctx, session, old, old_ep, target, target_ep, faults):
             stamps = after.get("switch_timing") or {}
             finish_seen = time.monotonic()
             time.sleep(HOLD)
+            probes.finish_measurement()
 
         settled = ctx.xl("status")
         snapshot(settled)

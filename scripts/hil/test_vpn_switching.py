@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hil.tests.vpn_switching import (PROTECTION, SCENARIOS, Sample, check_switch_cleanup, exercise,
-                                     verify_failures, verify_running, verify_target, verify_traffic, xray_processes)
+                                     needs_tail_confirmation, verify_failures, verify_running, verify_target, verify_traffic, xray_processes)
 from hil.vpn_session import Selection
 
 OLD = "192.0.2.1"
@@ -120,6 +120,22 @@ class VPNSwitchTrafficTest(unittest.TestCase):
                 samples[-1] = replace(samples[-1], start=1.51)
                 with self.assertRaisesRegex(RuntimeError, rf"FAIL: {protocol} gap 1.510s"):
                     verify_failures(protocol, samples, (0.25, 1))
+
+    def test_tail_confirmation_preserves_original_timeout(self):
+        samples = trace("UDP", [0, 0.25], [0.25])
+        self.assertTrue(needs_tail_confirmation(samples))
+        extended = samples + trace("UDP", [1.25, 1.5])
+        self.assertFalse(needs_tail_confirmation(extended))
+        verify_failures("UDP", extended, None)
+        self.assertEqual(sum(bool(s.error) for s in extended), 1)
+
+    def test_tail_confirmation_does_not_hide_other_failures(self):
+        self.assertFalse(needs_tail_confirmation(trace("UDP", [0, 0.25, 0.5], [0.25, 0.5])))
+        samples = trace("TCP", [0, 0.25], [0.25])
+        samples.append(replace(samples[-1], protocol="UDP", error="probe generator: missed launch"))
+        self.assertFalse(needs_tail_confirmation(samples))
+        with self.assertRaisesRegex(RuntimeError, "INCONCLUSIVE"):
+            verify_failures("TCP", trace("TCP", [0, 0.25, 2], [0.25]), None)
 
     def test_unbounded_failure_is_inconclusive(self):
         samples = trace("TCP", [0, 0.25], [0.25])
