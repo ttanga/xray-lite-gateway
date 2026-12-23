@@ -19,6 +19,7 @@ import (
 
 const schema = 1
 const maxJSON = 128 << 10
+const localSocksPort = 10808
 
 var (
 	namePattern  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -239,7 +240,9 @@ func xrayConfig(inbounds, outbounds []xrayObject) xrayObject {
 }
 
 func renderXray(p Profile, port int) []byte {
-	data, _ := json.Marshal(xrayConfig([]xrayObject{lanInbound(port)}, []xrayObject{vlessOutbound(p, "vpn")}))
+	config := xrayConfig([]xrayObject{lanInbound(port), localSocksInbound()}, []xrayObject{vlessOutbound(p, "vpn")})
+	config["routing"] = xrayObject{"rules": []xrayRule{localSocksRule("vpn")}}
+	data, _ := json.Marshal(config)
 	return data
 }
 

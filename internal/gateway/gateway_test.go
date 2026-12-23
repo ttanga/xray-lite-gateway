@@ -61,6 +61,63 @@ func TestVLESS(t *testing.T) {
 	}
 }
 
+func TestLocalSOCKSInboundRouting(t *testing.T) {
+	profile, err := importVLESS(dummyLink + "?security=tls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, wantOutbound string
+		config             []byte
+	}{
+		{name: "single profile", wantOutbound: "vpn", config: renderXray(profile, 15080)},
+		{name: "active chain", wantOutbound: "vpn-0", config: renderVPN([]Profile{profile}, 15080, t.TempDir(), 0)},
+		{name: "waiting chain fails closed", wantOutbound: blockOutbound, config: renderVPN([]Profile{profile}, 15080, t.TempDir(), -1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var config struct {
+				Inbounds []struct {
+					Tag      string         `json:"tag"`
+					Listen   string         `json:"listen"`
+					Port     int            `json:"port"`
+					Protocol string         `json:"protocol"`
+					Settings map[string]any `json:"settings"`
+				} `json:"inbounds"`
+				Routing struct {
+					Rules []xrayRule `json:"rules"`
+				} `json:"routing"`
+			}
+			if err := json.Unmarshal(tc.config, &config); err != nil {
+				t.Fatal(err)
+			}
+			var socks, lan bool
+			for _, inbound := range config.Inbounds {
+				switch inbound.Tag {
+				case "local-socks":
+					socks = inbound.Listen == "127.0.0.1" && inbound.Port == localSocksPort &&
+						inbound.Protocol == "socks" && inbound.Settings["auth"] == "noauth" &&
+						inbound.Settings["udp"] == false
+				case "lan":
+					lan = inbound.Protocol == "dokodemo-door"
+				}
+			}
+			if !socks || !lan {
+				t.Fatalf("missing or incorrect local SOCKS/LAN inbound: %+v", config.Inbounds)
+			}
+			found := false
+			for _, rule := range config.Routing.Rules {
+				if rule.RuleTag == "local-socks" && len(rule.InboundTag) == 1 &&
+					rule.InboundTag[0] == "local-socks" && rule.OutboundTag == tc.wantOutbound {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("SOCKS route did not target %q: %+v", tc.wantOutbound, config.Routing.Rules)
+			}
+		})
+	}
+}
+
 func TestSettingsAndPrivateStorage(t *testing.T) {
 	s := defaults()
 	for _, bad := range []LAN{{Interface: "-j", Port: 15080}, {Source: "192.0.2.1/24", Port: 15080},

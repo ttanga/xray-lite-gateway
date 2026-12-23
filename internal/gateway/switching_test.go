@@ -204,7 +204,7 @@ func TestLiveVPNSwitch(t *testing.T) {
 			}
 			lan := slices.IndexFunc(rules, func(r xrayRule) bool { return r.RuleTag == "lan" })
 			if len(inbounds) != c.handlers.count || len(outbounds) != c.handlers.count ||
-				len(rules) != c.handlers.count+1 || lan < 0 || !strings.HasPrefix(rules[lan].OutboundTag, c.handlers.prefix()) {
+				len(rules) != c.handlers.count+2 || lan < 0 || !strings.HasPrefix(rules[lan].OutboundTag, c.handlers.prefix()) {
 				t.Fatalf("routing or abandoned handlers remain: %v %v %v", rules, inbounds, outbounds)
 			}
 			if tc.stagedRestart {

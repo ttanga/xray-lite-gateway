@@ -211,6 +211,11 @@ func (c *controller) config(port int) (string, []byte, error) {
 			cfg = renderVPN([]Profile{profiles.Entries[name]}, port, c.run, 0)
 		}
 	}
+	if occupied, _, err := listenerState(localSocksPort); err != nil {
+		return "", nil, err
+	} else if occupied && c.pid() == 0 {
+		return "", nil, errors.New("local SOCKS port 10808 is already in use")
+	}
 	if err := private(c.xray, 0700); err != nil {
 		return "", nil, errors.New("missing or unsafe ARM64 Xray executable")
 	}

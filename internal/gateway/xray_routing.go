@@ -57,8 +57,20 @@ func (h vpnHandlers) probeRules() []xrayRule {
 	return rules
 }
 
+func localSocksInbound() xrayObject {
+	return xrayObject{
+		"tag": "local-socks", "listen": "127.0.0.1", "port": localSocksPort, "protocol": "socks",
+		"settings": xrayObject{"auth": "noauth", "udp": false},
+	}
+}
+
+func localSocksRule(outbound string) xrayRule {
+	return xrayRule{"field", []string{"local-socks"}, "local-socks", outbound}
+}
+
 func (h vpnHandlers) rules(active int) []xrayRule {
-	return append(h.probeRules(), xrayRule{"field", []string{"lan"}, "lan", h.outbound(active)})
+	rules := append(h.probeRules(), xrayRule{"field", []string{"lan"}, "lan", h.outbound(active)})
+	return append(rules, localSocksRule(h.outbound(active)))
 }
 
 func (h vpnHandlers) configs(run string, profiles []Profile) (inbounds, outbounds []xrayObject) {
@@ -74,7 +86,7 @@ func renderVPN(profiles []Profile, port int, run string, active int) []byte {
 	h := vpnHandlers{count: len(profiles)}
 	probes, vpns := h.configs(run, profiles)
 	// Unmatched traffic (including traffic to a removed handler) fails closed.
-	inbounds := append([]xrayObject{lanInbound(port)}, probes...)
+	inbounds := append([]xrayObject{lanInbound(port), localSocksInbound()}, probes...)
 	outbounds := append([]xrayObject{{"tag": blockOutbound, "protocol": "blackhole"}}, vpns...)
 	config := xrayConfig(inbounds, outbounds)
 	config["api"] = xrayObject{"tag": "control", "listen": filepath.Join(run, routeSocket) + ",0600",
