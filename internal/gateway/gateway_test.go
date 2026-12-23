@@ -71,7 +71,7 @@ func TestLocalSOCKSInboundRouting(t *testing.T) {
 		config             []byte
 	}{
 		{name: "single profile", wantOutbound: "vpn", config: renderXray(profile, 15080)},
-		{name: "active chain", wantOutbound: "vpn-0", config: renderVPN([]Profile{profile}, 15080, t.TempDir(), 0)},
+		{name: "active chain", wantOutbound: "vpn-0-0", config: renderVPN([]Profile{profile}, 15080, t.TempDir(), 0)},
 		{name: "waiting chain fails closed", wantOutbound: blockOutbound, config: renderVPN([]Profile{profile}, 15080, t.TempDir(), -1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
