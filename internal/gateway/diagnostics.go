@@ -149,11 +149,30 @@ func defaultRouteSummary(routes string) string {
 }
 
 func interfaceAddressSummary(addresses, iface string) string {
-	var selected []string
+	var selected, wireless, all []string
 	for line := range strings.Lines(addresses) {
 		fields := strings.Fields(line)
-		if iface == "" || (len(fields) > 1 && fields[1] == iface) {
-			selected = append(selected, strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		line = strings.TrimSpace(line)
+		if iface != "" {
+			if fields[1] == iface {
+				selected = append(selected, line)
+			}
+			continue
+		}
+		all = append(all, line)
+		name := fields[1]
+		if strings.HasPrefix(name, "wlan") || strings.HasPrefix(name, "wifi") ||
+			strings.HasPrefix(name, "ap") || strings.HasPrefix(name, "swlan") {
+			wireless = append(wireless, line)
+		}
+	}
+	if iface == "" {
+		selected = wireless
+		if len(selected) == 0 {
+			selected = all
 		}
 	}
 	if len(selected) == 0 {
@@ -163,6 +182,27 @@ func interfaceAddressSummary(addresses, iface string) string {
 		return "no IPv4 address on " + iface
 	}
 	return strings.Join(selected, "\n")
+}
+
+func linkSummary(links string) string {
+	var wireless, all []string
+	for line := range strings.Lines(links) {
+		line = strings.TrimSpace(line)
+		all = append(all, line)
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimSuffix(fields[1], ":")
+		if strings.HasPrefix(name, "wlan") || strings.HasPrefix(name, "wifi") ||
+			strings.HasPrefix(name, "ap") || strings.HasPrefix(name, "swlan") {
+			wireless = append(wireless, line)
+		}
+	}
+	if len(wireless) > 0 {
+		return strings.Join(wireless, "\n")
+	}
+	return strings.Join(all, "\n")
 }
 
 func (c *controller) logDiagnostic(level, name, message string, attempt uint64, stage string, network *networkSnapshot) {
