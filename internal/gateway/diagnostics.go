@@ -29,6 +29,14 @@ type networkSnapshot struct {
 	ReturnRoute          string `json:"return_route,omitempty"`
 	ForwardingGlobal     string `json:"ipv4_forwarding_global,omitempty"`
 	ForwardingInterface  string `json:"ipv4_forwarding_interface,omitempty"`
+	IPv4Rules            string `json:"ipv4_policy_rules,omitempty"`
+	PolicyRoutes         string `json:"gateway_route_table,omitempty"`
+	ForwardHooksIPv4     string `json:"ipv4_forward_hooks,omitempty"`
+	ForwardChainIPv4     string `json:"ipv4_forward_chain,omitempty"`
+	CaptureHooksIPv4     string `json:"ipv4_capture_hooks,omitempty"`
+	CaptureChainIPv4     string `json:"ipv4_capture_chain,omitempty"`
+	ForwardHooksIPv6     string `json:"ipv6_forward_hooks,omitempty"`
+	ForwardChainIPv6     string `json:"ipv6_forward_chain,omitempty"`
 }
 
 type diagnosticEvent struct {
@@ -212,6 +220,27 @@ func linkSummary(links string) string {
 		return strings.Join(wireless, "\n")
 	}
 	return strings.Join(all, "\n")
+}
+
+func captureNetworkDiagnostics(snapshot *networkSnapshot) {
+	if snapshot == nil {
+		return
+	}
+	run := func(tool string, args ...string) string {
+		out, err := runAndroidCommand("", tool, args...)
+		if err != nil {
+			return "error: " + clipDiagnostic(err.Error(), 128)
+		}
+		return clipDiagnostic(out, 384)
+	}
+	snapshot.IPv4Rules = run("ip", "-4", "rule", "show")
+	snapshot.PolicyRoutes = run("ip", "-4", "route", "show", "table", tableID)
+	snapshot.ForwardHooksIPv4 = run("iptables", "-t", "filter", "-S", "FORWARD")
+	snapshot.ForwardChainIPv4 = run("iptables", "-t", "filter", "-S", "XLG2_FORWARD")
+	snapshot.CaptureHooksIPv4 = run("iptables", "-t", "mangle", "-S", "PREROUTING")
+	snapshot.CaptureChainIPv4 = run("iptables", "-t", "mangle", "-S", "XLG2_CAPTURE")
+	snapshot.ForwardHooksIPv6 = run("ip6tables", "-t", "filter", "-S", "FORWARD")
+	snapshot.ForwardChainIPv6 = run("ip6tables", "-t", "filter", "-S", "XLG2_FORWARD")
 }
 
 func (c *controller) logDiagnostic(level, name, message string, attempt uint64, stage string, network *networkSnapshot) {
