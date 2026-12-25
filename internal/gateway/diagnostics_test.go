@@ -23,6 +23,10 @@ func TestDiagnosticLogRetainsRecentEvents(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	allEvents := readAllDiagnosticEvents(run)
+	if len(allEvents) != diagnosticVisibleEvents+12 {
+		t.Fatalf("full diagnostic export lost retained events: got %d", len(allEvents))
+	}
 	events := readDiagnosticEvents(run)
 	if len(events) != diagnosticVisibleEvents {
 		t.Fatalf("expected %d visible events, got %d", diagnosticVisibleEvents, len(events))
