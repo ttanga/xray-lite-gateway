@@ -185,7 +185,7 @@ func (c *controller) attemptStart(now time.Time) error {
 		c.logDiagnostic("error", "recovery.attempt_failed", err.Error(), attempt, "start", nil)
 		c.scheduleRetry(now, err)
 	} else {
-		c.logDiagnostic("info", "recovery.restored", "Start procedure completed without an error", attempt, "ready", nil)
+		c.logDiagnostic("info", "recovery.attempt_succeeded", "Start procedure completed without an error", attempt, "ready", nil)
 		c.guardPending = false
 		c.retryAt = time.Time{}
 		c.failure = ""
