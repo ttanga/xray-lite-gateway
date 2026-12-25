@@ -315,7 +315,7 @@ func (c *controller) start() (result error) {
 		if result != nil {
 			c.logDiagnostic("error", "start.failed", result.Error(), c.recoveryAttempts, stage, nil)
 		} else {
-			c.logDiagnostic("info", "start.completed", "Gateway dataplane is ready", c.recoveryAttempts, "ready", nil)
+			c.logDiagnostic("info", "start.completed", "Start procedure completed; VPN-chain readiness is tracked separately", c.recoveryAttempts, "complete", nil)
 		}
 	}()
 	s, err := c.settings()
@@ -397,6 +397,7 @@ func (c *controller) start() (result error) {
 	if err := c.waitListeners(p.Port); err != nil {
 		return errors.Join(err, c.stop(false))
 	}
+	stage = "vpn_chain_route"
 	if chain != nil {
 		if chain.active != chain.applied {
 			if err := c.applyChainRoute(); err != nil {
@@ -419,6 +420,9 @@ func (c *controller) start() (result error) {
 	stage = "wifi_low_latency"
 	if s.LowLatency {
 		c.lowLatencyError = errorText(c.enableLowLatency())
+		if c.lowLatencyError != "" {
+			c.logDiagnostic("warn", "network.low_latency_unavailable", c.lowLatencyError, c.recoveryAttempts, stage, nil)
+		}
 	}
 	return nil
 }
