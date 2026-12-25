@@ -107,10 +107,13 @@ func serve(autonomous bool) error {
 		return err
 	}
 	if paused && autonomous {
+		c.logDiagnostic("warn", "controller.autostart_paused", "Autostart is paused for this Android boot; saved Start intent was not resumed", 0, "startup", nil)
 		return nil
 	}
 	if paused {
+		c.logDiagnostic("info", "controller.resume", "Explicit controller launch is clearing the boot-scoped pause", 0, "startup", nil)
 		if err := c.resume(); err != nil {
+			c.logDiagnostic("error", "controller.resume_failed", err.Error(), 0, "startup", nil)
 			return err
 		}
 	}
