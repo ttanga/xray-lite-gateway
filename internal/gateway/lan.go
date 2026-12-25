@@ -61,6 +61,7 @@ func observe(lan LAN) (plan, error) {
 func observeDetailed(lan LAN) (plan, networkSnapshot, error) {
 	p := plan{LAN: lan}
 	var snapshot networkSnapshot
+	snapshot.Interface = lan.Interface
 	runIP := func(args ...string) (string, error) {
 		out, err := runAndroidCommand("", "ip", args...)
 		if err != nil {
