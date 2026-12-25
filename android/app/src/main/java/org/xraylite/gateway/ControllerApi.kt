@@ -33,9 +33,9 @@ internal class ControllerApi(private val token: String) {
             ) {
                 return@use ScreenState("unauthorized", message = "Controller identity could not be verified. Link again through Magisk.")
             }
-            val method = if (action == Action.STATUS) "GET" else "POST"
+            val method = if (action == Action.STATUS || action == Action.DIAGNOSTICS) "GET" else "POST"
             send(socket, method, action.endpoint, token, data?.toString(), close = true)
-            val reply = response(socket, input, if (method == "GET") 5_000 else 145_000)
+            val reply = response(socket, input, if (action == Action.DIAGNOSTICS) 15_000 else if (method == "GET") 5_000 else 145_000)
             when (reply.code) {
                 401 -> ScreenState("unauthorized", message = "Controller authorization failed. Link again through Magisk.")
                 503 -> ScreenState("unavailable", message = "Controller is busy. Try again shortly.")
@@ -107,7 +107,7 @@ internal class ControllerApi(private val token: String) {
                 length = header.substringAfter(':').trim().toIntOrNull() ?: throw IOException()
             }
         }
-        if (length !in 0..131_072) throw IOException()
+        if (length !in 0..(4 * 1024 * 1024)) throw IOException()
         val body = ByteArray(length)
         var offset = 0
         while (offset < length) {
