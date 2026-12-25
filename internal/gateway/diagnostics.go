@@ -152,11 +152,14 @@ func interfaceAddressSummary(addresses, iface string) string {
 	var selected []string
 	for line := range strings.Lines(addresses) {
 		fields := strings.Fields(line)
-		if len(fields) > 1 && fields[1] == iface {
+		if iface == "" || (len(fields) > 1 && fields[1] == iface) {
 			selected = append(selected, strings.TrimSpace(line))
 		}
 	}
 	if len(selected) == 0 {
+		if iface == "" {
+			return "no local IPv4 addresses"
+		}
 		return "no IPv4 address on " + iface
 	}
 	return strings.Join(selected, "\n")
