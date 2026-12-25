@@ -107,7 +107,7 @@ func (l *diagnosticLog) append(event diagnosticEvent) error {
 	return closeErr
 }
 
-func readDiagnosticEvents(run string) []diagnosticEvent {
+func readAllDiagnosticEvents(run string) []diagnosticEvent {
 	var events []diagnosticEvent
 	for _, path := range []string{filepath.Join(run, diagnosticLogFile + ".1"), filepath.Join(run, diagnosticLogFile)} {
 		f, err := os.Open(path)
@@ -124,6 +124,11 @@ func readDiagnosticEvents(run string) []diagnosticEvent {
 		}
 		_ = f.Close()
 	}
+	return events
+}
+
+func readDiagnosticEvents(run string) []diagnosticEvent {
+	events := readAllDiagnosticEvents(run)
 	if len(events) > diagnosticVisibleEvents {
 		events = events[len(events)-diagnosticVisibleEvents:]
 	}
