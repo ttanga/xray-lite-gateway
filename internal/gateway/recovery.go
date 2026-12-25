@@ -105,6 +105,7 @@ func (c *controller) reconcileLAN(s Settings) (plan, error) {
 			level = "error"
 			message = prefix + "; " + message
 		}
+		captureNetworkDiagnostics(&snapshot)
 		c.logDiagnostic(level, event, message, c.recoveryAttempts, stage, &snapshot)
 		return observed, observeErr
 	}
@@ -269,6 +270,7 @@ func (c *controller) maintain(now time.Time, sample bool, previous status) bool 
 					if observeErr != nil {
 						level, message = "error", observeErr.Error()
 					}
+					captureNetworkDiagnostics(&snapshot)
 					c.logDiagnostic(level, "network.monitor", message, c.recoveryAttempts, "retry_wait", &snapshot)
 				}
 			}
@@ -306,6 +308,7 @@ func (c *controller) maintain(now time.Time, sample bool, previous status) bool 
 		if err != nil {
 			level, message = "error", err.Error()
 		}
+		captureNetworkDiagnostics(&snapshot)
 		c.logDiagnostic(level, "network.monitor", message, c.recoveryAttempts, "running", &snapshot)
 	}
 	wantCapture := c.chain == nil || c.chain.active >= 0
