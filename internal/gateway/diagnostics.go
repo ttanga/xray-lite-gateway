@@ -19,6 +19,10 @@ const (
 )
 
 type networkSnapshot struct {
+	Interface           string `json:"interface,omitempty"`
+	Upstream            string `json:"upstream,omitempty"`
+	Address             string `json:"address,omitempty"`
+	Subnet              string `json:"subnet,omitempty"`
 	Routes             string `json:"ipv4_routes,omitempty"`
 	Link               string `json:"lan_link,omitempty"`
 	Addresses          string `json:"ipv4_addresses,omitempty"`
