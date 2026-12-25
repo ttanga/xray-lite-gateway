@@ -96,6 +96,7 @@ func (c *controller) reconcileLAN(s Settings) (plan, error) {
 	recordObservation := func(event, stage, prefix string) (plan, error) {
 		observed, snapshot, observeErr := observeDetailed(s.LAN)
 		c.lastNetworkDiagnostic = time.Now()
+		c.lastNetworkError = errorText(observeErr)
 		level, message := "info", "LAN observation passed"
 		if observeErr != nil {
 			level, message = "error", observeErr.Error()
@@ -296,8 +297,10 @@ func (c *controller) maintain(now time.Time, sample bool, previous status) bool 
 		return true
 	}
 	current, snapshot, err := observeDetailed(s.LAN)
-	if c.lastNetworkDiagnostic.IsZero() || now.Sub(c.lastNetworkDiagnostic) >= 30*time.Second || err != nil {
+	networkError := errorText(err)
+	if c.lastNetworkDiagnostic.IsZero() || now.Sub(c.lastNetworkDiagnostic) >= 30*time.Second || networkError != c.lastNetworkError {
 		c.lastNetworkDiagnostic = now
+		c.lastNetworkError = networkError
 		level, message := "info", "Periodic LAN observation"
 		if err != nil {
 			level, message = "error", err.Error()
