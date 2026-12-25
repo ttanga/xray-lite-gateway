@@ -102,6 +102,7 @@ func (c *controller) reconcileLAN(s Settings) (plan, error) {
 			level, message = "error", observeErr.Error()
 		}
 		if prefix != "" {
+			level = "error"
 			message = prefix + "; " + message
 		}
 		c.logDiagnostic(level, event, message, c.recoveryAttempts, stage, &snapshot)
