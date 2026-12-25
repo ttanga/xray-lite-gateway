@@ -732,6 +732,10 @@ private fun GatewayDiagnosticEvents(status: JSONObject) {
         }
         event.optJSONObject("network")?.let { network ->
             for ((label, key) in listOf(
+                "Observed interface" to "interface",
+                "Observed gateway" to "upstream",
+                "Observed address" to "address",
+                "Observed subnet" to "subnet",
                 "IPv4 routes" to "ipv4_routes",
                 "LAN link" to "lan_link",
                 "IPv4 addresses" to "ipv4_addresses",
