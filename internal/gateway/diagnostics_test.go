@@ -56,7 +56,7 @@ func TestDiagnosticLogRotatesWithoutLosingNewEvents(t *testing.T) {
 }
 
 func TestNetworkDiagnosticSummaryKeepsLANWhenDefaultRouteIsMissing(t *testing.T) {
-	addresses := "1: lo inet 127.0.0.1/8 scope host lo\\n3: wlan0 inet 192.168.43.2/24 brd 192.168.43.255 scope global wlan0\\n"
+	addresses := "1: lo inet 127.0.0.1/8 scope host lo\n3: wlan0 inet 192.168.43.2/24 brd 192.168.43.255 scope global wlan0\n"
 	if got := defaultRouteSummary("192.168.43.0/24 dev wlan0 proto kernel"); got != "no IPv4 default routes" {
 		t.Fatalf("unexpected default route summary: %q", got)
 	}
