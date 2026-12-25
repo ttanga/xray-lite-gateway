@@ -98,7 +98,7 @@ func serve(autonomous bool) error {
 		return err
 	}
 	c.diag, c.diagError = openDiagnosticLog(run)
-	c.logDiagnostic("info", "controller.started", "Controller process started", 0, "startup", nil)
+	c.logDiagnostic("info", "controller.started", "Controller process started; Android boot_id="+c.boot, 0, "startup", nil)
 	c.desired, err = desiredAt(c.home)
 	c.intentError = errorText(err)
 	c.logDiagnostic("info", "controller.intent_loaded", "Saved Start intent: "+map[bool]string{true:"running", false:"stopped"}[c.desired], 0, "startup", nil)
