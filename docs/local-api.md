@@ -12,7 +12,8 @@ APK сначала открывает соединение и запрашива
 
 | Метод | Путь | Тело |
 | --- | --- | --- |
-| GET | `/v1/status`, `/v1/version`, `/v1/profiles`, `/v1/settings` | Снимок состояния со схемой CLI 1 |
+| GET | `/v1/status`, `/v1/version`, `/v1/profiles`, `/v1/settings` | Снимок состояния со схемой CLI 1; включает последние 48 событий `diagnostic_events` |
+| GET | `/v1/diagnostics` | Полная сохранённая история событий Controller из текущего журнала и одного архива |
 | POST | `/v1/start`, `/v1/stop`, `/v1/restart`, `/v1/check` | Пустое |
 | POST | `/v1/import` | JSON `{"name":"home","link":"<VLESS URL>"}` |
 | POST | `/v1/select` | JSON `{"name":"home"}` |
