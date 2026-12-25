@@ -397,6 +397,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                         it.optString("low_latency_error").takeIf(String::isNotBlank)?.let { detail -> Text(detail) }
                         Text("Autostart: ${if (settings?.optBoolean("autostart") == true) "Enabled" else "Disabled"}")
                         FailoverEvents(it)
+                        GatewayDiagnosticEvents(it)
                     }
 
                 }
@@ -693,6 +694,58 @@ private fun ChainEditor(
             }
         }, enabled = enabled && !duplicate && name.trim().isNotEmpty() && name.trim().codePointCount(0, name.trim().length) <= 128 && name.none { it.isISOControl() } && order.isNotEmpty()) { Text("Save chain") }
         TextButton(onClick = close, enabled = enabled) { Text("Cancel") }
+    }
+}
+
+@Composable
+private fun GatewayDiagnosticEvents(status: JSONObject) {
+    val events = status.optJSONArray("diagnostic_events")
+    HorizontalDivider()
+    Text("Gateway recovery log", style = MaterialTheme.typography.titleMedium)
+    status.optString("diagnostics_error").takeIf(String::isNotBlank)?.let {
+        Text("Log storage error: $it", color = MaterialTheme.colorScheme.error)
+    }
+    if (events == null || events.length() == 0) {
+        Text("No gateway events recorded yet.", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    Text("Persistent local history · newest events first. Copy Diagnostics includes the full retained event list.",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val clock = DateTimeFormatter.ofPattern("dd MMM HH:mm:ss").withZone(ZoneId.systemDefault())
+    for (index in events.length() - 1 downTo maxOf(0, events.length() - 24)) {
+        val event = events.optJSONObject(index) ?: continue
+        val time = event.optString("time")
+        val localTime = runCatching { clock.format(Instant.parse(time)) }.getOrDefault(time)
+        val attempt = event.optLong("attempt")
+        val heading = buildString {
+            append(localTime)
+            append(" · ")
+            append(event.optString("level").uppercase())
+            append(" · ")
+            append(event.optString("event"))
+            if (attempt > 0) append(" · attempt #$attempt")
+            event.optString("stage").takeIf(String::isNotBlank)?.let { append(" · "); append(it) }
+        }
+        Text(heading, style = MaterialTheme.typography.bodyMedium)
+        event.optString("message").takeIf(String::isNotBlank)?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        event.optJSONObject("network")?.let { network ->
+            for ((label, key) in listOf(
+                "IPv4 routes" to "ipv4_routes",
+                "LAN link" to "lan_link",
+                "IPv4 addresses" to "ipv4_addresses",
+                "Return route" to "return_route",
+                "IPv4 forwarding" to "ipv4_forwarding_global",
+                "Interface forwarding" to "ipv4_forwarding_interface",
+            )) {
+                network.optString(key).takeIf(String::isNotBlank)?.let {
+                    Text("$label: $it", style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        if (index > maxOf(0, events.length() - 24)) HorizontalDivider()
     }
 }
 
