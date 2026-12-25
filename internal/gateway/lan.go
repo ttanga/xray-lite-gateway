@@ -139,16 +139,17 @@ func observeDetailed(lan LAN) (plan, networkSnapshot, error) {
 	}
 	link, linkErr := runIP("-o", "link", "show", "dev", p.Interface)
 	snapshot.Link = clipDiagnostic(link, 256)
+	addresses, addressErr := runIP("-4", "-o", "addr", "show")
+	snapshot.Addresses = clipDiagnostic(interfaceAddressSummary(addresses, p.Interface), 512)
+	captureForwarding(p.Interface)
 	if linkErr != nil {
 		return p, snapshot, linkErr
 	}
 	if !regexp.MustCompile(`[<,]UP[,>]`).MatchString(link) {
 		return p, snapshot, fmt.Errorf("LAN interface %s is unavailable or down", p.Interface)
 	}
-	addresses, err := runIP("-4", "-o", "addr", "show")
-	snapshot.Addresses = clipDiagnostic(interfaceAddressSummary(addresses, p.Interface), 512)
-	if err != nil {
-		return p, snapshot, err
+	if addressErr != nil {
+		return p, snapshot, addressErr
 	}
 	for line := range strings.Lines(addresses) {
 		f := strings.Fields(line)
@@ -178,7 +179,6 @@ func observeDetailed(lan LAN) (plan, networkSnapshot, error) {
 	if p.Subnet.IsValid() {
 		snapshot.Subnet = p.Subnet.String()
 	}
-	captureForwarding(p.Interface)
 	if !p.Subnet.IsValid() || p.Subnet.Bits() < 1 || !usableLANAddr(p.Upstream) || slices.Contains(p.Local, p.Upstream) {
 		return p, snapshot, fmt.Errorf("no LAN IPv4 subnet with an on-link upstream")
 	}
