@@ -107,7 +107,7 @@ internal class ControllerApi(private val token: String) {
                 length = header.substringAfter(':').trim().toIntOrNull() ?: throw IOException()
             }
         }
-        if (length !in 0..(4 * 1024 * 1024)) throw IOException()
+        if (length !in 0..(8 * 1024 * 1024)) throw IOException()
         val body = ByteArray(length)
         var offset = 0
         while (offset < length) {
