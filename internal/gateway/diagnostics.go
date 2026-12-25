@@ -80,7 +80,7 @@ func (l *diagnosticLog) append(event diagnosticEvent) error {
 		if err := os.Rename(l.path, backup); err != nil {
 			return err
 		}
-		f, err = os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		f, err = os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0600)
 		if err != nil {
 			return err
 		}
