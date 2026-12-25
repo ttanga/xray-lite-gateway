@@ -749,6 +749,14 @@ private fun GatewayDiagnosticEvents(status: JSONObject) {
                 "Return route" to "return_route",
                 "IPv4 forwarding" to "ipv4_forwarding_global",
                 "Interface forwarding" to "ipv4_forwarding_interface",
+                "IPv4 policy rules" to "ipv4_policy_rules",
+                "Gateway route table" to "gateway_route_table",
+                "IPv4 FORWARD hooks" to "ipv4_forward_hooks",
+                "IPv4 gateway guard" to "ipv4_forward_chain",
+                "IPv4 capture hooks" to "ipv4_capture_hooks",
+                "IPv4 capture chain" to "ipv4_capture_chain",
+                "IPv6 FORWARD hooks" to "ipv6_forward_hooks",
+                "IPv6 gateway guard" to "ipv6_forward_chain",
             )) {
                 network.optString(key).takeIf(String::isNotBlank)?.let {
                     Text("$label: $it", style = MaterialTheme.typography.labelSmall,
