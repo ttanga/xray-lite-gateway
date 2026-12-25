@@ -736,7 +736,7 @@ private fun GatewayDiagnosticEvents(status: JSONObject) {
                 "Observed gateway" to "upstream",
                 "Observed address" to "address",
                 "Observed subnet" to "subnet",
-                "IPv4 routes" to "ipv4_routes",
+                "IPv4 default routes" to "ipv4_default_routes",
                 "LAN link" to "lan_link",
                 "IPv4 addresses" to "ipv4_addresses",
                 "Return route" to "return_route",
