@@ -72,6 +72,8 @@ type status struct {
 	Traffic             map[string]trafficSample `json:"traffic"`
 	UptimeSeconds       int64                    `json:"uptime_seconds"`
 	Checks              map[string]checkStats    `json:"checks"`
+	DiagnosticEvents    []diagnosticEvent        `json:"diagnostic_events"`
+	DiagnosticsError    string                   `json:"diagnostics_error,omitempty"`
 }
 
 func baseStatus(state string) status {
@@ -108,7 +110,12 @@ type controller struct {
 	stats                   trafficState
 	checks                  map[string]checkStats
 
-	failoverEvents []failoverEvent
+	failoverEvents         []failoverEvent
+	diag                   *diagnosticLog
+	diagError              string
+	recoveryAttempts       uint64
+	lastNetworkDiagnostic time.Time
+	lastNetworkError       string
 }
 
 type savedPlan struct {
@@ -302,15 +309,26 @@ func guards(p plan) error {
 	return errors.Join(f[0].apply(false, false), f[1].apply(false, false))
 }
 
-func (c *controller) start() error {
+func (c *controller) start() (result error) {
+	stage := "settings"
+	c.logDiagnostic("info", "start.begin", "Starting gateway dataplane", c.recoveryAttempts, stage, nil)
+	defer func() {
+		if result != nil {
+			c.logDiagnostic("error", "start.failed", result.Error(), c.recoveryAttempts, stage, nil)
+		} else {
+			c.logDiagnostic("info", "start.completed", "Start procedure completed; VPN-chain readiness is tracked separately", c.recoveryAttempts, "complete", nil)
+		}
+	}()
 	s, err := c.settings()
 	if err != nil {
 		return err
 	}
+	stage = "lan_reconciliation"
 	p, err := c.reconcileLAN(s)
 	if err != nil {
 		return err
 	}
+	stage = "profile_configuration"
 	if c.chain == nil && c.pid() == 0 {
 		profiles, err := c.profiles()
 		if err != nil {
@@ -336,6 +354,7 @@ func (c *controller) start() error {
 	}
 	var cfg []byte
 	var profile string
+	stage = "listener_preflight"
 	if c.pid() == 0 {
 		occupied, _, err := listenerState(p.Port)
 		if err != nil {
@@ -349,16 +368,19 @@ func (c *controller) start() error {
 			return err
 		}
 	}
+	stage = "listener_guard"
 	f := p.firewall()
 	if err := f[2].apply(false, false); err != nil {
 		return errors.Join(err, c.quiesceCapture(&p))
 	}
+	stage = "policy_routing"
 	if err := p.setRoutes(true); err != nil {
 		return errors.Join(err, c.quiesceCapture(&p))
 	}
 	if err := p.verifyRoute(); err != nil {
 		return errors.Join(err, c.quiesceCapture(&p))
 	}
+	stage = "xray_process"
 	if c.pid() == 0 {
 		c.handlers = vpnHandlers{count: 1}
 		if chain != nil {
@@ -372,9 +394,11 @@ func (c *controller) start() error {
 		c.runningProfile = profile
 		c.startedAt = time.Now()
 	}
+	stage = "xray_listeners"
 	if err := c.waitListeners(p.Port); err != nil {
 		return errors.Join(err, c.stop(false))
 	}
+	stage = "vpn_chain_route"
 	if chain != nil {
 		if chain.active != chain.applied {
 			if err := c.applyChainRoute(); err != nil {
@@ -387,14 +411,19 @@ func (c *controller) start() error {
 			return nil
 		}
 	}
+	stage = "tproxy_capture"
 	if err := f[3].apply(false, false); err != nil {
 		return errors.Join(err, c.quiesceCapture(&p))
 	}
 	if chain != nil {
 		c.runningProfile = chain.names[chain.active]
 	}
+	stage = "wifi_low_latency"
 	if s.LowLatency {
 		c.lowLatencyError = errorText(c.enableLowLatency())
+		if c.lowLatencyError != "" {
+			c.logDiagnostic("warn", "network.low_latency_unavailable", c.lowLatencyError, c.recoveryAttempts, stage, nil)
+		}
 	}
 	return nil
 }
@@ -502,6 +531,8 @@ func (c *controller) report() status {
 	}
 	s.LowLatencyErr = c.lowLatencyError
 	s.FailoverEvents = append(s.FailoverEvents, c.failoverEvents...)
+	s.DiagnosticEvents = readDiagnosticEvents(c.run)
+	s.DiagnosticsError = c.diagError
 	if c.chain != nil {
 		s.RunningChain = c.chain.name
 		s.ProfileHealth = make(map[string]string)

@@ -93,6 +93,8 @@ func localAPI(token string, command dispatch) *http.Server {
 			switch r.URL.Path {
 			case "/v1/status", "/v1/version", "/v1/profiles":
 				method, action = http.MethodGet, "_snapshot"
+			case "/v1/diagnostics":
+				method, action = http.MethodGet, "diagnostics"
 			case "/v1/settings":
 				method, action = http.MethodGet, "_snapshot"
 				if r.Method == http.MethodPost {
