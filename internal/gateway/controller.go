@@ -115,6 +115,7 @@ type controller struct {
 	diagError      string
 	recoveryAttempts uint64
 	lastNetworkDiagnostic time.Time
+	lastNetworkError      string
 }
 
 type savedPlan struct {
