@@ -69,7 +69,7 @@ func observeDetailed(lan LAN) (plan, networkSnapshot, error) {
 		return out, nil
 	}
 	routes, err := runIP("-4", "route", "show", "table", "all")
-	snapshot.Routes = clipDiagnostic(routes, 512)
+	snapshot.Routes = clipDiagnostic(defaultRouteSummary(routes), 512)
 	if err != nil {
 		return p, snapshot, err
 	}
@@ -86,7 +86,7 @@ func observeDetailed(lan LAN) (plan, networkSnapshot, error) {
 		return p, snapshot, fmt.Errorf("LAN interface %s is unavailable or down", p.Interface)
 	}
 	addresses, err := runIP("-4", "-o", "addr", "show")
-	snapshot.Addresses = clipDiagnostic(addresses, 512)
+	snapshot.Addresses = clipDiagnostic(interfaceAddressSummary(addresses, p.Interface), 512)
 	if err != nil {
 		return p, snapshot, err
 	}
