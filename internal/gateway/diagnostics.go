@@ -14,7 +14,7 @@ import (
 
 const (
 	diagnosticLogFile        = "gateway-diagnostics.jsonl"
-	diagnosticMaxBytes       = 1 << 20
+	diagnosticMaxBytes       = 2 << 20
 	diagnosticVisibleEvents  = 48
 )
 
