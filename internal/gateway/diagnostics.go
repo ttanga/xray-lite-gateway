@@ -13,22 +13,22 @@ import (
 )
 
 const (
-	diagnosticLogFile = "gateway-diagnostics.jsonl"
-	diagnosticMaxBytes = 1 << 20
-	diagnosticVisibleEvents = 48
+	diagnosticLogFile        = "gateway-diagnostics.jsonl"
+	diagnosticMaxBytes       = 1 << 20
+	diagnosticVisibleEvents  = 48
 )
 
 type networkSnapshot struct {
-	Interface           string `json:"interface,omitempty"`
-	Upstream            string `json:"upstream,omitempty"`
-	Address             string `json:"address,omitempty"`
-	Subnet              string `json:"subnet,omitempty"`
-	Routes             string `json:"ipv4_default_routes,omitempty"`
-	Link               string `json:"lan_link,omitempty"`
-	Addresses          string `json:"ipv4_addresses,omitempty"`
-	ReturnRoute        string `json:"return_route,omitempty"`
-	ForwardingGlobal   string `json:"ipv4_forwarding_global,omitempty"`
-	ForwardingInterface string `json:"ipv4_forwarding_interface,omitempty"`
+	Interface            string `json:"interface,omitempty"`
+	Upstream             string `json:"upstream,omitempty"`
+	Address              string `json:"address,omitempty"`
+	Subnet               string `json:"subnet,omitempty"`
+	Routes               string `json:"ipv4_default_routes,omitempty"`
+	Link                 string `json:"lan_link,omitempty"`
+	Addresses            string `json:"ipv4_addresses,omitempty"`
+	ReturnRoute          string `json:"return_route,omitempty"`
+	ForwardingGlobal     string `json:"ipv4_forwarding_global,omitempty"`
+	ForwardingInterface  string `json:"ipv4_forwarding_interface,omitempty"`
 }
 
 type diagnosticEvent struct {
