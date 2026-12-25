@@ -191,7 +191,11 @@ func controllerLoop(c *controller, queue <-chan operation, ticks <-chan time.Tim
 				continue
 			}
 			s, shutdown := c.execute(op.request)
-			if op.request.Action != "check" && op.request.Action != "preflight" {
+			if op.request.Action == "diagnostics" {
+				// Do not retain the potentially multi-megabyte export in the
+				// frequently polled status snapshot.
+				snapshot = c.report()
+			} else if op.request.Action != "check" && op.request.Action != "preflight" {
 				snapshot = s
 				snapshot.OK = true
 			}
