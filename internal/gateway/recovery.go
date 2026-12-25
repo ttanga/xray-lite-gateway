@@ -93,22 +93,31 @@ func (c *controller) quiesceCapture(p *plan) error {
 
 func (c *controller) reconcileLAN(s Settings) (plan, error) {
 	var p plan
+	recordObservation := func(event, stage, prefix string) (plan, error) {
+		observed, snapshot, observeErr := observeDetailed(s.LAN)
+		c.lastNetworkDiagnostic = time.Now()
+		level, message := "info", "LAN observation passed"
+		if observeErr != nil {
+			level, message = "error", observeErr.Error()
+		}
+		if prefix != "" {
+			message = prefix + "; " + message
+		}
+		c.logDiagnostic(level, event, message, c.recoveryAttempts, stage, &snapshot)
+		return observed, observeErr
+	}
 	saved, err := c.network()
 	if err != nil {
-		return p, errors.Join(err, c.quiesceCapture(nil))
+		_, observeErr := recordObservation("network.observe_ownership_error", "lan_ownership", "LAN ownership record failed: "+err.Error())
+		return p, errors.Join(err, observeErr, c.quiesceCapture(nil))
 	}
 	if saved != nil {
 		if err := guards(*saved); err != nil {
-			return p, errors.Join(err, c.quiesceCapture(saved))
+			_, observeErr := recordObservation("network.observe_guard_error", "lan_guards", "Existing LAN guard repair failed: "+err.Error())
+			return p, errors.Join(err, observeErr, c.quiesceCapture(saved))
 		}
 	}
-	p, snapshot, observeErr := observeDetailed(s.LAN)
-	c.lastNetworkDiagnostic = time.Now()
-	level, message := "info", "LAN observation passed"
-	if observeErr != nil {
-		level, message = "error", observeErr.Error()
-	}
-	c.logDiagnostic(level, "network.observe", message, c.recoveryAttempts, "lan_observation", &snapshot)
+	p, observeErr := recordObservation("network.observe", "lan_observation", "")
 	return c.reconcileObserved(p, saved, observeErr)
 }
 
