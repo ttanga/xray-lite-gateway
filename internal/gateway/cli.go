@@ -237,6 +237,10 @@ func (c *controller) execute(req request) (status, bool) {
 	}
 	switch req.Action {
 	case "status":
+	case "diagnostics":
+		s := c.report()
+		s.DiagnosticEvents = readAllDiagnosticEvents(c.run)
+		return s, false
 	case "preflight":
 		err = c.preflight()
 	case "start", "restart":
