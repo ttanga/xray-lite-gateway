@@ -308,15 +308,26 @@ func guards(p plan) error {
 	return errors.Join(f[0].apply(false, false), f[1].apply(false, false))
 }
 
-func (c *controller) start() error {
+func (c *controller) start() (result error) {
+	stage := "settings"
+	c.logDiagnostic("info", "start.begin", "Starting gateway dataplane", c.recoveryAttempts, stage, nil)
+	defer func() {
+		if result != nil {
+			c.logDiagnostic("error", "start.failed", result.Error(), c.recoveryAttempts, stage, nil)
+		} else {
+			c.logDiagnostic("info", "start.completed", "Gateway dataplane is ready", c.recoveryAttempts, "ready", nil)
+		}
+	}()
 	s, err := c.settings()
 	if err != nil {
 		return err
 	}
+	stage = "lan_reconciliation"
 	p, err := c.reconcileLAN(s)
 	if err != nil {
 		return err
 	}
+	stage = "profile_configuration"
 	if c.chain == nil && c.pid() == 0 {
 		profiles, err := c.profiles()
 		if err != nil {
@@ -342,6 +353,7 @@ func (c *controller) start() error {
 	}
 	var cfg []byte
 	var profile string
+	stage = "listener_preflight"
 	if c.pid() == 0 {
 		occupied, _, err := listenerState(p.Port)
 		if err != nil {
@@ -355,16 +367,19 @@ func (c *controller) start() error {
 			return err
 		}
 	}
+	stage = "listener_guard"
 	f := p.firewall()
 	if err := f[2].apply(false, false); err != nil {
 		return errors.Join(err, c.quiesceCapture(&p))
 	}
+	stage = "policy_routing"
 	if err := p.setRoutes(true); err != nil {
 		return errors.Join(err, c.quiesceCapture(&p))
 	}
 	if err := p.verifyRoute(); err != nil {
 		return errors.Join(err, c.quiesceCapture(&p))
 	}
+	stage = "xray_process"
 	if c.pid() == 0 {
 		c.handlers = vpnHandlers{count: 1}
 		if chain != nil {
@@ -378,6 +393,7 @@ func (c *controller) start() error {
 		c.runningProfile = profile
 		c.startedAt = time.Now()
 	}
+	stage = "xray_listeners"
 	if err := c.waitListeners(p.Port); err != nil {
 		return errors.Join(err, c.stop(false))
 	}
@@ -393,12 +409,14 @@ func (c *controller) start() error {
 			return nil
 		}
 	}
+	stage = "tproxy_capture"
 	if err := f[3].apply(false, false); err != nil {
 		return errors.Join(err, c.quiesceCapture(&p))
 	}
 	if chain != nil {
 		c.runningProfile = chain.names[chain.active]
 	}
+	stage = "wifi_low_latency"
 	if s.LowLatency {
 		c.lowLatencyError = errorText(c.enableLowLatency())
 	}
