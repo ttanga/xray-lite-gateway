@@ -91,6 +91,22 @@ func observeDetailed(lan LAN) (plan, networkSnapshot, error) {
 		}
 		links, linkErr := runIP(args...)
 		snapshot.Link = clipDiagnostic(linkSummary(links), 256)
+		diagnosticInterface := iface
+		if diagnosticInterface == "" {
+			for line := range strings.Lines(links) {
+				fields := strings.Fields(line)
+				if len(fields) < 2 {
+					continue
+				}
+				name := strings.Split(strings.TrimSuffix(fields[1], ":"), "@")[0]
+				if strings.HasPrefix(name, "wlan") || strings.HasPrefix(name, "wifi") ||
+					strings.HasPrefix(name, "ap") || strings.HasPrefix(name, "swlan") {
+					diagnosticInterface = name
+					break
+				}
+			}
+		}
+		captureForwarding(diagnosticInterface)
 		addresses, addressErr := runIP("-4", "-o", "addr", "show")
 		snapshot.Addresses = clipDiagnostic(interfaceAddressSummary(addresses, iface), 512)
 		if linkErr != nil {
@@ -108,6 +124,12 @@ func observeDetailed(lan LAN) (plan, networkSnapshot, error) {
 		return p, snapshot, err
 	}
 	p.Interface, p.Upstream, err = findUpstream(routes, p.Interface)
+	if p.Interface != "" {
+		snapshot.Interface = p.Interface
+	}
+	if p.Upstream.IsValid() {
+		snapshot.Upstream = p.Upstream.String()
+	}
 	if err != nil {
 		captureUnselectedInterfaces(lan.Interface)
 		captureForwarding(lan.Interface)
@@ -148,6 +170,12 @@ func observeDetailed(lan LAN) (plan, networkSnapshot, error) {
 	}
 	slices.SortFunc(p.Local, netip.Addr.Compare)
 	p.Local = slices.Compact(p.Local)
+	if p.Address.IsValid() {
+		snapshot.Address = p.Address.String()
+	}
+	if p.Subnet.IsValid() {
+		snapshot.Subnet = p.Subnet.String()
+	}
 	captureForwarding(p.Interface)
 	if !p.Subnet.IsValid() || p.Subnet.Bits() < 1 || !usableLANAddr(p.Upstream) || slices.Contains(p.Local, p.Upstream) {
 		return p, snapshot, fmt.Errorf("no LAN IPv4 subnet with an on-link upstream")
