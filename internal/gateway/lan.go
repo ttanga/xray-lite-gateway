@@ -90,7 +90,7 @@ func observeDetailed(lan LAN) (plan, networkSnapshot, error) {
 			args = []string{"-o", "link", "show", "dev", iface}
 		}
 		links, linkErr := runIP(args...)
-		snapshot.Link = clipDiagnostic(links, 256)
+		snapshot.Link = clipDiagnostic(linkSummary(links), 256)
 		addresses, addressErr := runIP("-4", "-o", "addr", "show")
 		snapshot.Addresses = clipDiagnostic(interfaceAddressSummary(addresses, iface), 512)
 		if linkErr != nil {
