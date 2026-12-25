@@ -126,6 +126,8 @@ func observeDetailed(lan LAN) (plan, networkSnapshot, error) {
 	p.Interface, p.Upstream, err = findUpstream(routes, p.Interface)
 	if p.Interface != "" {
 		snapshot.Interface = p.Interface
+	} else {
+		snapshot.Interface = lan.Interface
 	}
 	if p.Upstream.IsValid() {
 		snapshot.Upstream = p.Upstream.String()
