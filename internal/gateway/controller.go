@@ -72,8 +72,8 @@ type status struct {
 	Traffic             map[string]trafficSample `json:"traffic"`
 	UptimeSeconds       int64                    `json:"uptime_seconds"`
 	Checks              map[string]checkStats    `json:"checks"`
-	DiagnosticEvents    []diagnosticEvent         `json:"diagnostic_events"`
-	DiagnosticsError    string                    `json:"diagnostics_error,omitempty"`
+	DiagnosticEvents    []diagnosticEvent        `json:"diagnostic_events"`
+	DiagnosticsError    string                   `json:"diagnostics_error,omitempty"`
 }
 
 func baseStatus(state string) status {
@@ -110,12 +110,12 @@ type controller struct {
 	stats                   trafficState
 	checks                  map[string]checkStats
 
-	failoverEvents []failoverEvent
-	diag           *diagnosticLog
-	diagError      string
-	recoveryAttempts uint64
+	failoverEvents         []failoverEvent
+	diag                   *diagnosticLog
+	diagError              string
+	recoveryAttempts       uint64
 	lastNetworkDiagnostic time.Time
-	lastNetworkError      string
+	lastNetworkError       string
 }
 
 type savedPlan struct {
