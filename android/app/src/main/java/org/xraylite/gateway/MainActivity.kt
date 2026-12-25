@@ -380,8 +380,15 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Diagnostics", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                         IconButton(onClick = {
-                            val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Diagnostics", state + "\\n" + screen.message + "\\n" + (status?.let { JSONObject(it.toString()).apply { remove("edit_link") }.toString(2) } ?: "")))
+                            scope.launch {
+                                val diagnostic = withContext(Dispatchers.IO) { root.perform(Action.DIAGNOSTICS) }
+                                val payload = diagnostic.status?.let {
+                                    JSONObject(it.toString()).apply { remove("edit_link") }.toString(2)
+                                } ?: (state + "\\n" + screen.message + "\\n" + diagnostic.message + "\\n" +
+                                    (status?.let { JSONObject(it.toString()).apply { remove("edit_link") }.toString(2) } ?: ""))
+                                val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Diagnostics", payload))
+                            }
                         }, modifier = Modifier.semantics { contentDescription = "Copy diagnostics" }) { Icon(androidx.compose.ui.res.painterResource(android.R.drawable.ic_menu_save), null) }
                     }
                     Button(onClick = { run(Action.CHECK) }, enabled = installed && !busy) { Text("Run network checks") }
