@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -229,7 +230,11 @@ func captureNetworkDiagnostics(snapshot *networkSnapshot) {
 	run := func(tool string, args ...string) string {
 		out, err := runAndroidCommand("", tool, args...)
 		if err != nil {
-			return "error: " + clipDiagnostic(err.Error(), 128)
+			detail := err.Error()
+			if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
+				detail += ": " + clipDiagnostic(string(exit.Stderr), 128)
+			}
+			return "error: " + clipDiagnostic(detail, 256)
 		}
 		return clipDiagnostic(out, 384)
 	}
