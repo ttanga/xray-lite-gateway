@@ -23,7 +23,7 @@ type networkSnapshot struct {
 	Upstream            string `json:"upstream,omitempty"`
 	Address             string `json:"address,omitempty"`
 	Subnet              string `json:"subnet,omitempty"`
-	Routes             string `json:"ipv4_routes,omitempty"`
+	Routes             string `json:"ipv4_default_routes,omitempty"`
 	Link               string `json:"lan_link,omitempty"`
 	Addresses          string `json:"ipv4_addresses,omitempty"`
 	ReturnRoute        string `json:"return_route,omitempty"`
