@@ -133,6 +133,34 @@ func clipDiagnostic(value string, limit int) string {
 	return value
 }
 
+func defaultRouteSummary(routes string) string {
+	var defaults []string
+	for line := range strings.Lines(routes) {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "default ") {
+			defaults = append(defaults, line)
+		}
+	}
+	if len(defaults) == 0 {
+		return "no IPv4 default routes"
+	}
+	return strings.Join(defaults, "\n")
+}
+
+func interfaceAddressSummary(addresses, iface string) string {
+	var selected []string
+	for line := range strings.Lines(addresses) {
+		fields := strings.Fields(line)
+		if len(fields) > 1 && fields[1] == iface {
+			selected = append(selected, strings.TrimSpace(line))
+		}
+	}
+	if len(selected) == 0 {
+		return "no IPv4 address on " + iface
+	}
+	return strings.Join(selected, "\n")
+}
+
 func (c *controller) logDiagnostic(level, name, message string, attempt uint64, stage string, network *networkSnapshot) {
 	if c.diag == nil {
 		return
