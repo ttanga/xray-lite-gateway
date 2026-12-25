@@ -1,0 +1,147 @@
+package gateway
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	diagnosticLogFile = "gateway-diagnostics.jsonl"
+	diagnosticMaxBytes = 1 << 20
+	diagnosticVisibleEvents = 48
+)
+
+type networkSnapshot struct {
+	Routes             string `json:"ipv4_routes,omitempty"`
+	Link               string `json:"lan_link,omitempty"`
+	Addresses          string `json:"ipv4_addresses,omitempty"`
+	ReturnRoute        string `json:"return_route,omitempty"`
+	ForwardingGlobal   string `json:"ipv4_forwarding_global,omitempty"`
+	ForwardingInterface string `json:"ipv4_forwarding_interface,omitempty"`
+}
+
+type diagnosticEvent struct {
+	Time    time.Time        `json:"time"`
+	Level   string           `json:"level"`
+	Event   string           `json:"event"`
+	Message string           `json:"message,omitempty"`
+	Attempt uint64           `json:"attempt,omitempty"`
+	Stage   string           `json:"stage,omitempty"`
+	Network *networkSnapshot `json:"network,omitempty"`
+}
+
+type diagnosticLog struct {
+	path string
+	mu   sync.Mutex
+}
+
+func openDiagnosticLog(run string) (*diagnosticLog, error) {
+	path := filepath.Join(run, diagnosticLogFile)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if err := f.Chmod(0600); err != nil {
+		return nil, err
+	}
+	return &diagnosticLog{path: path}, nil
+}
+
+func (l *diagnosticLog) append(event diagnosticEvent) error {
+	if l == nil {
+		return errors.New("diagnostic log is unavailable")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	if info.Size() >= diagnosticMaxBytes {
+		if err := f.Close(); err != nil {
+			return err
+		}
+		backup := l.path + ".1"
+		_ = os.Remove(backup)
+		if err := os.Rename(l.path, backup); err != nil {
+			return err
+		}
+		f, err = os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			return err
+		}
+	}
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		return err
+	}
+	data, err := json.Marshal(event)
+	if err == nil {
+		_, err = f.Write(append(data, '\n'))
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+func readDiagnosticEvents(run string) []diagnosticEvent {
+	var events []diagnosticEvent
+	for _, path := range []string{filepath.Join(run, diagnosticLogFile + ".1"), filepath.Join(run, diagnosticLogFile)} {
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 4096), 64*1024)
+		for scanner.Scan() {
+			var event diagnosticEvent
+			if json.Unmarshal(scanner.Bytes(), &event) == nil && !event.Time.IsZero() {
+				events = append(events, event)
+			}
+		}
+		_ = f.Close()
+	}
+	if len(events) > diagnosticVisibleEvents {
+		events = events[len(events)-diagnosticVisibleEvents:]
+	}
+	return events
+}
+
+func clipDiagnostic(value string, limit int) string {
+	value = strings.TrimSpace(value)
+	if len(value) > limit {
+		return value[:limit] + "…"
+	}
+	return value
+}
+
+func (c *controller) logDiagnostic(level, name, message string, attempt uint64, stage string, network *networkSnapshot) {
+	if c.diag == nil {
+		return
+	}
+	err := c.diag.append(diagnosticEvent{
+		Time: time.Now().UTC(), Level: level, Event: name,
+		Message: clipDiagnostic(message, 1024), Attempt: attempt, Stage: stage, Network: network,
+	})
+	if err != nil {
+		c.diagError = clipDiagnostic(err.Error(), 256)
+	}
+}
