@@ -65,7 +65,11 @@ func observeDetailed(lan LAN) (plan, networkSnapshot, error) {
 	runIP := func(args ...string) (string, error) {
 		out, err := runAndroidCommand("", "ip", args...)
 		if err != nil {
-			return out, fmt.Errorf("Android command failed: ip %s: %w", strings.Join(args, " "), err)
+			detail := err.Error()
+			if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
+				detail += ": " + clipDiagnostic(string(exit.Stderr), 256)
+			}
+			return out, fmt.Errorf("Android command failed: ip %s: %s", strings.Join(args, " "), detail)
 		}
 		return out, nil
 	}
