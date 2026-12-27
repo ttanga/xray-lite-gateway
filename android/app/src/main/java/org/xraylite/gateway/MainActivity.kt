@@ -380,8 +380,15 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Diagnostics", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                         IconButton(onClick = {
-                            val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Diagnostics", state + "\\n" + screen.message + "\\n" + (status?.let { JSONObject(it.toString()).apply { remove("edit_link") }.toString(2) } ?: "")))
+                            scope.launch {
+                                val diagnostic = withContext(Dispatchers.IO) { root.perform(Action.DIAGNOSTICS) }
+                                val payload = diagnostic.status?.let {
+                                    JSONObject(it.toString()).apply { remove("edit_link") }.toString(2)
+                                } ?: (state + "\\n" + screen.message + "\\n" + diagnostic.message + "\\n" +
+                                    (status?.let { JSONObject(it.toString()).apply { remove("edit_link") }.toString(2) } ?: ""))
+                                val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Diagnostics", payload))
+                            }
                         }, modifier = Modifier.semantics { contentDescription = "Copy diagnostics" }) { Icon(androidx.compose.ui.res.painterResource(android.R.drawable.ic_menu_save), null) }
                     }
                     Button(onClick = { run(Action.CHECK) }, enabled = installed && !busy) { Text("Run network checks") }
@@ -397,6 +404,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                         it.optString("low_latency_error").takeIf(String::isNotBlank)?.let { detail -> Text(detail) }
                         Text("Autostart: ${if (settings?.optBoolean("autostart") == true) "Enabled" else "Disabled"}")
                         FailoverEvents(it)
+                        GatewayDiagnosticEvents(it)
                     }
 
                 }
@@ -693,6 +701,70 @@ private fun ChainEditor(
             }
         }, enabled = enabled && !duplicate && name.trim().isNotEmpty() && name.trim().codePointCount(0, name.trim().length) <= 128 && name.none { it.isISOControl() } && order.isNotEmpty()) { Text("Save chain") }
         TextButton(onClick = close, enabled = enabled) { Text("Cancel") }
+    }
+}
+
+@Composable
+private fun GatewayDiagnosticEvents(status: JSONObject) {
+    val events = status.optJSONArray("diagnostic_events")
+    HorizontalDivider()
+    Text("Gateway recovery log", style = MaterialTheme.typography.titleMedium)
+    status.optString("diagnostics_error").takeIf(String::isNotBlank)?.let {
+        Text("Log storage error: $it", color = MaterialTheme.colorScheme.error)
+    }
+    if (events == null || events.length() == 0) {
+        Text("No gateway events recorded yet.", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    Text("Persistent local history · newest events first. Copy Diagnostics includes the full retained event list.",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val clock = DateTimeFormatter.ofPattern("dd MMM HH:mm:ss").withZone(ZoneId.systemDefault())
+    for (index in events.length() - 1 downTo maxOf(0, events.length() - 24)) {
+        val event = events.optJSONObject(index) ?: continue
+        val time = event.optString("time")
+        val localTime = runCatching { clock.format(Instant.parse(time)) }.getOrDefault(time)
+        val attempt = event.optLong("attempt")
+        val heading = buildString {
+            append(localTime)
+            append(" · ")
+            append(event.optString("level").uppercase())
+            append(" · ")
+            append(event.optString("event"))
+            if (attempt > 0) append(" · attempt #$attempt")
+            event.optString("stage").takeIf(String::isNotBlank)?.let { append(" · "); append(it) }
+        }
+        Text(heading, style = MaterialTheme.typography.bodyMedium)
+        event.optString("message").takeIf(String::isNotBlank)?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        event.optJSONObject("network")?.let { network ->
+            for ((label, key) in listOf(
+                "Observed interface" to "interface",
+                "Observed gateway" to "upstream",
+                "Observed address" to "address",
+                "Observed subnet" to "subnet",
+                "IPv4 default routes" to "ipv4_default_routes",
+                "LAN link" to "lan_link",
+                "IPv4 addresses" to "ipv4_addresses",
+                "Return route" to "return_route",
+                "IPv4 forwarding" to "ipv4_forwarding_global",
+                "Interface forwarding" to "ipv4_forwarding_interface",
+                "IPv4 policy rules" to "ipv4_policy_rules",
+                "Gateway route table" to "gateway_route_table",
+                "IPv4 FORWARD hooks" to "ipv4_forward_hooks",
+                "IPv4 gateway guard" to "ipv4_forward_chain",
+                "IPv4 capture hooks" to "ipv4_capture_hooks",
+                "IPv4 capture chain" to "ipv4_capture_chain",
+                "IPv6 FORWARD hooks" to "ipv6_forward_hooks",
+                "IPv6 gateway guard" to "ipv6_forward_chain",
+            )) {
+                network.optString(key).takeIf(String::isNotBlank)?.let {
+                    Text("$label: $it", style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        if (index > maxOf(0, events.length() - 24)) HorizontalDivider()
     }
 }
 

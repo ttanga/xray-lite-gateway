@@ -74,6 +74,9 @@ func (c *controller) scheduleRetry(now time.Time, err error) {
 		c.backoff = min(c.backoff*2, 30*time.Second)
 	}
 	c.retryAt = now.Add(c.backoff)
+	c.logDiagnostic("error", "recovery.retry_scheduled",
+		"Retry scheduled at "+c.retryAt.UTC().Format(time.RFC3339)+" after "+c.backoff.String()+": "+c.failure,
+		c.recoveryAttempts, "retry_wait", nil)
 }
 
 // quiesceCapture retains both FORWARD guards and the routing ownership record.
@@ -90,17 +93,35 @@ func (c *controller) quiesceCapture(p *plan) error {
 
 func (c *controller) reconcileLAN(s Settings) (plan, error) {
 	var p plan
+	recordObservation := func(event, stage, prefix string) (plan, error) {
+		observed, snapshot, observeErr := observeDetailed(s.LAN)
+		c.lastNetworkDiagnostic = time.Now()
+		c.lastNetworkError = errorText(observeErr)
+		level, message := "info", "LAN observation passed"
+		if observeErr != nil {
+			level, message = "error", observeErr.Error()
+		}
+		if prefix != "" {
+			level = "error"
+			message = prefix + "; " + message
+		}
+		captureNetworkDiagnostics(&snapshot)
+		c.logDiagnostic(level, event, message, c.recoveryAttempts, stage, &snapshot)
+		return observed, observeErr
+	}
 	saved, err := c.network()
 	if err != nil {
-		return p, errors.Join(err, c.quiesceCapture(nil))
+		_, observeErr := recordObservation("network.observe_ownership_error", "lan_ownership", "LAN ownership record failed: "+err.Error())
+		return p, errors.Join(err, observeErr, c.quiesceCapture(nil))
 	}
 	if saved != nil {
 		if err := guards(*saved); err != nil {
-			return p, errors.Join(err, c.quiesceCapture(saved))
+			_, observeErr := recordObservation("network.observe_guard_error", "lan_guards", "Existing LAN guard repair failed: "+err.Error())
+			return p, errors.Join(err, observeErr, c.quiesceCapture(saved))
 		}
 	}
-	p, err = observe(s.LAN)
-	return c.reconcileObserved(p, saved, err)
+	p, observeErr := recordObservation("network.observe", "lan_observation", "")
+	return c.reconcileObserved(p, saved, observeErr)
 }
 
 func (c *controller) reconcileObserved(p plan, saved *plan, err error) (plan, error) {
@@ -146,6 +167,9 @@ func canMovePlan(old, next plan) error {
 }
 
 func (c *controller) attemptStart(now time.Time) error {
+	c.recoveryAttempts++
+	attempt := c.recoveryAttempts
+	c.logDiagnostic("info", "recovery.attempt", "Automatic start attempt", attempt, "begin", nil)
 	if c.pid() == 0 {
 		c.cancelSwitch()
 	}
@@ -159,8 +183,10 @@ func (c *controller) attemptStart(now time.Time) error {
 		err = c.start()
 	}
 	if err != nil {
+		c.logDiagnostic("error", "recovery.attempt_failed", err.Error(), attempt, "start", nil)
 		c.scheduleRetry(now, err)
 	} else {
+		c.logDiagnostic("info", "recovery.attempt_succeeded", "Start procedure completed without an error", attempt, "ready", nil)
 		c.guardPending = false
 		c.retryAt = time.Time{}
 		c.failure = ""
@@ -228,6 +254,24 @@ func (c *controller) maintain(now time.Time, sample bool, previous status) bool 
 			if p, err := c.network(); err == nil && p != nil {
 				if err := guards(*p); err != nil {
 					c.failure = errorText(errors.Join(err, c.quiesceCapture(p)))
+					c.logDiagnostic("error", "network.guard_repair_failed", c.failure, c.recoveryAttempts, "retry_wait", nil)
+				}
+			}
+			// Observe Android's actual LAN state during long retry periods.
+			// This is diagnostic only: it does not change retry timing or plans.
+			if c.lastNetworkDiagnostic.IsZero() || now.Sub(c.lastNetworkDiagnostic) >= 30*time.Second {
+				c.lastNetworkDiagnostic = now
+				settings, settingsErr := c.settings()
+				if settingsErr != nil {
+					c.logDiagnostic("error", "network.monitor_failed", settingsErr.Error(), c.recoveryAttempts, "retry_wait", nil)
+				} else {
+					_, snapshot, observeErr := observeDetailed(settings.LAN)
+					level, message := "info", "LAN observation passed while waiting for retry"
+					if observeErr != nil {
+						level, message = "error", observeErr.Error()
+					}
+					captureNetworkDiagnostics(&snapshot)
+					c.logDiagnostic(level, "network.monitor", message, c.recoveryAttempts, "retry_wait", &snapshot)
 				}
 			}
 		}
@@ -255,7 +299,18 @@ func (c *controller) maintain(now time.Time, sample bool, previous status) bool 
 		c.scheduleRetry(now, errors.Join(err, c.quiesceCapture(nil)))
 		return true
 	}
-	current, err := observe(s.LAN)
+	current, snapshot, err := observeDetailed(s.LAN)
+	networkError := errorText(err)
+	if c.lastNetworkDiagnostic.IsZero() || now.Sub(c.lastNetworkDiagnostic) >= 30*time.Second || networkError != c.lastNetworkError {
+		c.lastNetworkDiagnostic = now
+		c.lastNetworkError = networkError
+		level, message := "info", "Periodic LAN observation"
+		if err != nil {
+			level, message = "error", err.Error()
+		}
+		captureNetworkDiagnostics(&snapshot)
+		c.logDiagnostic(level, "network.monitor", message, c.recoveryAttempts, "running", &snapshot)
+	}
 	wantCapture := c.chain == nil || c.chain.active >= 0
 	if err == nil && saved != nil && reflect.DeepEqual(current, *saved) &&
 		previous.PID != 0 && previous.GuardIPv4 && previous.GuardIPv6 && previous.Capture == wantCapture &&

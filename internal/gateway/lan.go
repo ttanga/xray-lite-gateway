@@ -52,22 +52,109 @@ type plan struct {
 }
 
 func observe(lan LAN) (plan, error) {
+	p, _, err := observeDetailed(lan)
+	return p, err
+}
+
+// observeDetailed returns the same validated plan as observe plus a bounded
+// snapshot of the Android network state used to make the decision.
+func observeDetailed(lan LAN) (plan, networkSnapshot, error) {
 	p := plan{LAN: lan}
-	routes, err := system("", "ip", "-4", "route", "show", "table", "all")
+	var snapshot networkSnapshot
+	snapshot.Interface = lan.Interface
+	runIP := func(args ...string) (string, error) {
+		out, err := runAndroidCommand("", "ip", args...)
+		if err != nil {
+			detail := err.Error()
+			if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
+				detail += ": " + clipDiagnostic(string(exit.Stderr), 256)
+			}
+			return out, fmt.Errorf("Android command failed: ip %s: %s", strings.Join(args, " "), detail)
+		}
+		return out, nil
+	}
+	captureForwarding := func(iface string) {
+		global, globalErr := readForwarding("/proc/sys/net/ipv4/ip_forward")
+		if globalErr == nil {
+			snapshot.ForwardingGlobal = clipDiagnostic(string(global), 32)
+		} else {
+			snapshot.ForwardingGlobal = "read error: " + clipDiagnostic(globalErr.Error(), 128)
+		}
+		if iface != "" {
+			value, err := readForwarding("/proc/sys/net/ipv4/conf/" + iface + "/forwarding")
+			if err == nil {
+				snapshot.ForwardingInterface = clipDiagnostic(string(value), 32)
+			} else {
+				snapshot.ForwardingInterface = "read error: " + clipDiagnostic(err.Error(), 128)
+			}
+		}
+	}
+	captureUnselectedInterfaces := func(iface string) {
+		args := []string{"-o", "link", "show"}
+		if iface != "" {
+			args = []string{"-o", "link", "show", "dev", iface}
+		}
+		links, linkErr := runIP(args...)
+		snapshot.Link = clipDiagnostic(linkSummary(links), 256)
+		diagnosticInterface := iface
+		if diagnosticInterface == "" {
+			for line := range strings.Lines(links) {
+				fields := strings.Fields(line)
+				if len(fields) < 2 {
+					continue
+				}
+				name := strings.Split(strings.TrimSuffix(fields[1], ":"), "@")[0]
+				if strings.HasPrefix(name, "wlan") || strings.HasPrefix(name, "wifi") ||
+					strings.HasPrefix(name, "ap") || strings.HasPrefix(name, "swlan") {
+					diagnosticInterface = name
+					break
+				}
+			}
+		}
+		captureForwarding(diagnosticInterface)
+		addresses, addressErr := runIP("-4", "-o", "addr", "show")
+		snapshot.Addresses = clipDiagnostic(interfaceAddressSummary(addresses, iface), 512)
+		if linkErr != nil {
+			snapshot.Link += " (error: " + clipDiagnostic(linkErr.Error(), 128) + ")"
+		}
+		if addressErr != nil {
+			snapshot.Addresses += " (error: " + clipDiagnostic(addressErr.Error(), 128) + ")"
+		}
+	}
+	routes, err := runIP("-4", "route", "show", "table", "all")
+	snapshot.Routes = clipDiagnostic(defaultRouteSummary(routes), 512)
 	if err != nil {
-		return p, err
+		captureUnselectedInterfaces(lan.Interface)
+		captureForwarding(lan.Interface)
+		return p, snapshot, err
 	}
 	p.Interface, p.Upstream, err = findUpstream(routes, p.Interface)
-	if err != nil {
-		return p, err
+	if p.Interface != "" {
+		snapshot.Interface = p.Interface
+	} else {
+		snapshot.Interface = lan.Interface
 	}
-	link, err := system("", "ip", "-o", "link", "show", "dev", p.Interface)
-	if err != nil || !regexp.MustCompile(`[<,]UP[,>]`).MatchString(link) {
-		return p, fmt.Errorf("LAN interface %s is unavailable or down", p.Interface)
+	if p.Upstream.IsValid() {
+		snapshot.Upstream = p.Upstream.String()
 	}
-	addresses, err := system("", "ip", "-4", "-o", "addr", "show")
 	if err != nil {
-		return p, err
+		captureUnselectedInterfaces(lan.Interface)
+		captureForwarding(lan.Interface)
+		return p, snapshot, err
+	}
+	link, linkErr := runIP("-o", "link", "show", "dev", p.Interface)
+	snapshot.Link = clipDiagnostic(link, 256)
+	addresses, addressErr := runIP("-4", "-o", "addr", "show")
+	snapshot.Addresses = clipDiagnostic(interfaceAddressSummary(addresses, p.Interface), 512)
+	captureForwarding(p.Interface)
+	if linkErr != nil {
+		return p, snapshot, linkErr
+	}
+	if !regexp.MustCompile(`[<,]UP[,>]`).MatchString(link) {
+		return p, snapshot, fmt.Errorf("LAN interface %s is unavailable or down", p.Interface)
+	}
+	if addressErr != nil {
+		return p, snapshot, addressErr
 	}
 	for line := range strings.Lines(addresses) {
 		f := strings.Fields(line)
@@ -76,7 +163,7 @@ func observe(lan LAN) (plan, error) {
 		}
 		address, err := netip.ParsePrefix(f[3])
 		if err != nil || !address.Addr().Is4() {
-			return p, fmt.Errorf("cannot read local IPv4 address")
+			return p, snapshot, fmt.Errorf("cannot read local IPv4 address")
 		}
 		p.Local = append(p.Local, address.Addr())
 		if broadcast, err := netip.ParseAddr(after(f, "brd")); err == nil && broadcast.Is4() {
@@ -84,21 +171,27 @@ func observe(lan LAN) (plan, error) {
 		}
 		if f[1] == p.Interface && address.Contains(p.Upstream) {
 			if p.Address.IsValid() && p.Address != address.Addr() {
-				return p, fmt.Errorf("multiple LAN addresses match the upstream gateway")
+				return p, snapshot, fmt.Errorf("multiple LAN addresses match the upstream gateway")
 			}
 			p.Address, p.Subnet = address.Addr(), address.Masked()
 		}
 	}
 	slices.SortFunc(p.Local, netip.Addr.Compare)
 	p.Local = slices.Compact(p.Local)
+	if p.Address.IsValid() {
+		snapshot.Address = p.Address.String()
+	}
+	if p.Subnet.IsValid() {
+		snapshot.Subnet = p.Subnet.String()
+	}
 	if !p.Subnet.IsValid() || p.Subnet.Bits() < 1 || !usableLANAddr(p.Upstream) || slices.Contains(p.Local, p.Upstream) {
-		return p, fmt.Errorf("no LAN IPv4 subnet with an on-link upstream")
+		return p, snapshot, fmt.Errorf("no LAN IPv4 subnet with an on-link upstream")
 	}
 	if p.Source != "" {
 		src, _ := prefix(p.Source)
 		if src.Bits() < p.Subnet.Bits() || !p.Subnet.Contains(src.Addr()) ||
 			(src.Bits() == 32 && (!usableLANAddr(src.Addr()) || slices.Contains(p.Local, src.Addr()))) {
-			return p, fmt.Errorf("source must belong to the observed LAN subnet")
+			return p, snapshot, fmt.Errorf("source must belong to the observed LAN subnet")
 		}
 	}
 	if p.Source == "" {
@@ -106,14 +199,18 @@ func observe(lan LAN) (plan, error) {
 	}
 	probe, err := p.sourceProbe()
 	if err != nil {
-		return p, err
+		return p, snapshot, err
 	}
-	back, err := system("", "ip", "-4", "route", "get", probe.String())
+	back, err := runIP("-4", "route", "get", probe.String())
+	snapshot.ReturnRoute = clipDiagnostic(back, 256)
 	f := strings.Fields(back)
-	if err != nil || after(f, "via") != "" || after(f, "dev") != p.Interface {
-		return p, fmt.Errorf("LAN source needs an on-link return route via %s", p.Interface)
+	if err != nil {
+		return p, snapshot, err
 	}
-	return p, p.checkForwarding()
+	if after(f, "via") != "" || after(f, "dev") != p.Interface {
+		return p, snapshot, fmt.Errorf("LAN source needs an on-link return route via %s", p.Interface)
+	}
+	return p, snapshot, p.checkForwarding()
 }
 
 func usableLANAddr(a netip.Addr) bool {

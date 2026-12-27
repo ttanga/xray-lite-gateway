@@ -97,17 +97,23 @@ func serve(autonomous bool) error {
 	if err != nil {
 		return err
 	}
+	c.diag, c.diagError = openDiagnosticLog(run)
+	c.logDiagnostic("info", "controller.started", "Controller process started; Android boot_id="+c.boot, 0, "startup", nil)
 	c.desired, err = desiredAt(c.home)
 	c.intentError = errorText(err)
+	c.logDiagnostic("info", "controller.intent_loaded", "Saved Start intent: "+map[bool]string{true: "running", false: "stopped"}[c.desired], 0, "startup", nil)
 	paused, err := c.paused()
 	if err != nil {
 		return err
 	}
 	if paused && autonomous {
+		c.logDiagnostic("warn", "controller.autostart_paused", "Autostart is paused for this Android boot; saved Start intent was not resumed", 0, "startup", nil)
 		return nil
 	}
 	if paused {
+		c.logDiagnostic("info", "controller.resume", "Explicit controller launch is clearing the boot-scoped pause", 0, "startup", nil)
 		if err := c.resume(); err != nil {
+			c.logDiagnostic("error", "controller.resume_failed", err.Error(), 0, "startup", nil)
 			return err
 		}
 	}
@@ -185,7 +191,11 @@ func controllerLoop(c *controller, queue <-chan operation, ticks <-chan time.Tim
 				continue
 			}
 			s, shutdown := c.execute(op.request)
-			if op.request.Action != "check" && op.request.Action != "preflight" {
+			if op.request.Action == "diagnostics" {
+				// Do not retain the potentially multi-megabyte export in the
+				// frequently polled status snapshot.
+				snapshot = c.report()
+			} else if op.request.Action != "check" && op.request.Action != "preflight" {
 				snapshot = s
 				snapshot.OK = true
 			}

@@ -15,7 +15,7 @@ private val tokenPattern = Regex("[0-9a-f]{64}")
 private val errorPattern = Regex("XLG_ERROR ([a-z_]+) ([0-9]+)")
 
 internal enum class Action(val endpoint: String = "") {
-    STATUS("status"), START("start"), STOP("stop"), RESTART("restart"), CHECK("check"),
+    STATUS("status"), DIAGNOSTICS("diagnostics"), START("start"), STOP("stop"), RESTART("restart"), CHECK("check"),
     CONFIGURE("settings"), IMPORT("import"), SELECT("select"), SAVE_CHAIN("chains"), DELETE("delete"), PROBE("probe"), READ_PROFILE("profile"),
     INITIALIZE, RETRY_SETUP, LINK, RECOVER, UPDATE
 }

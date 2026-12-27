@@ -55,6 +55,7 @@ func TestLocalAPI(t *testing.T) {
 		{"POST", "/v1/select", token, "", 400},
 		{"POST", "/v1/import", token, strings.Repeat("a", maxJSON+1), 413},
 		{"GET", "/v1/status", token, "", 200},
+		{"GET", "/v1/diagnostics", token, "", 200},
 		{"POST", "/v1/start", token, "", 200},
 		{"POST", "/v1/settings", token, "{}", 200},
 	} {
@@ -66,7 +67,7 @@ func TestLocalAPI(t *testing.T) {
 			t.Fatal("API exposed cross-origin access or the token")
 		}
 	}
-	if strings.Join(called, ",") != "_snapshot,start,configure" {
+	if strings.Join(called, ",") != "_snapshot,diagnostics,start,configure" {
 		t.Fatalf("unexpected commands: %v", called)
 	}
 	key, _ := hex.DecodeString(token)

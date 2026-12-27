@@ -227,6 +227,9 @@ func openController(run string) (*controller, error) {
 
 func (c *controller) execute(req request) (status, bool) {
 	var err error
+	if req.Action != "status" && req.Action != "check" && req.Action != "preflight" {
+		c.logDiagnostic("info", "command.received", "Controller command: "+req.Action, c.recoveryAttempts, req.Action, nil)
+	}
 	if c.switching != nil && slices.Contains([]string{"start", "restart", "select", "import", "chains", "delete", "clone-profile", "delete-chain", "probe"}, req.Action) {
 		s := c.report()
 		s.OK, s.Message = false, "VPN switch in progress; wait or stop Gateway"
@@ -234,6 +237,10 @@ func (c *controller) execute(req request) (status, bool) {
 	}
 	switch req.Action {
 	case "status":
+	case "diagnostics":
+		s := c.report()
+		s.DiagnosticEvents = readAllDiagnosticEvents(c.run)
+		return s, false
 	case "preflight":
 		err = c.preflight()
 	case "start", "restart":
@@ -304,6 +311,9 @@ func (c *controller) execute(req request) (status, bool) {
 	}
 	if err != nil {
 		s.OK, s.Message = false, err.Error()
+		c.logDiagnostic("error", "command.failed", req.Action+": "+err.Error(), c.recoveryAttempts, req.Action, nil)
+	} else if req.Action != "status" && req.Action != "check" && req.Action != "preflight" {
+		c.logDiagnostic("info", "command.completed", "Controller command completed: "+req.Action, c.recoveryAttempts, req.Action, nil)
 	}
 	return s, (req.Action == "shutdown" || req.Action == "_maintenance") && err == nil
 }
