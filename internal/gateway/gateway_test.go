@@ -144,6 +144,28 @@ func TestSettingsAndPrivateStorage(t *testing.T) {
 	}
 }
 
+func TestLANInterfaceIsAlwaysAutoDetected(t *testing.T) {
+	c := controller{home: t.TempDir(), run: t.TempDir()}
+	legacy := defaults()
+	legacy.LAN.Interface = "wlan1"
+	if err := writePrivate(filepath.Join(c.home, "settings.json"), legacy); err != nil {
+		t.Fatal(err)
+	}
+	if settings, err := c.settings(); err != nil || settings.LAN.Interface != "" {
+		t.Fatalf("legacy pinned interface was not normalized to Auto: %+v, %v", settings.LAN, err)
+	}
+	if err := c.configure([]byte(`{"schema":1,"lan":{"interface":"wlan0","port":15080}}`)); err != nil {
+		t.Fatal(err)
+	}
+	var persisted Settings
+	if err := readPrivate(filepath.Join(c.home, "settings.json"), &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if persisted.LAN.Interface != "" {
+		t.Fatalf("configured interface was persisted instead of Auto: %q", persisted.LAN.Interface)
+	}
+}
+
 func TestLowLatencyDefaultAndSavedChoice(t *testing.T) {
 	c := controller{home: t.TempDir(), run: t.TempDir()}
 	if settings, err := c.settings(); err != nil || !settings.LowLatency {
