@@ -83,6 +83,9 @@ func (c *controller) startExplicit(restart bool) error {
 		return err
 	}
 	c.hilCleanupFailed = false
+	// Only an explicit user Start/Restart may authorize moving an owned LAN
+	// plan to a different interface or listener port.
+	c.allowLANMigration = true
 	c.switchError, c.switchTiming = "", nil
 	if c.pendingSelection != nil {
 		p, err := c.profiles()

@@ -42,6 +42,7 @@ func (c *controller) setDesired(desired bool) error {
 	// Cancel retries on Stop even if persisting the change fails.
 	if !desired {
 		c.desired = false
+		c.allowLANMigration = false
 		c.restartPending = false
 		c.pendingSelection = nil
 		c.switchError = ""
@@ -100,6 +101,15 @@ func (c *controller) reconcileLAN(s Settings) (plan, error) {
 		}
 	}
 	p, err = observe(s.LAN)
+	if err == nil && saved != nil && c.allowLANMigration && p.Port != apiPort && planRequiresCleanup(*saved, p) {
+		// An explicit Start authorizes replacing the old ingress plan. Keep the
+		// old ownership record until stop(true) verifies every owned resource
+		// has been removed; retries retain this authorization on failure.
+		if err := c.stop(true); err != nil {
+			return p, err
+		}
+		saved = nil
+	}
 	return c.reconcileObserved(p, saved, err)
 }
 
@@ -136,10 +146,14 @@ func (c *controller) reconcileObserved(p plan, saved *plan, err error) (plan, er
 	return p, nil
 }
 
+func planRequiresCleanup(old, next plan) bool {
+	return old.Interface != next.Interface || old.Port != next.Port
+}
+
 func canMovePlan(old, next plan) error {
 	// Both guards, the listener guard and policy routes must still describe
 	// the same resources. Capture has already been removed from the old plan.
-	if old.Interface != next.Interface || old.Port != next.Port {
+	if planRequiresCleanup(old, next) {
 		return errors.New("LAN interface or listener port changed; remove the client routes and use cleanup")
 	}
 	return nil
@@ -165,6 +179,7 @@ func (c *controller) attemptStart(now time.Time) error {
 		c.retryAt = time.Time{}
 		c.failure = ""
 		c.waitingNetwork = false
+		c.allowLANMigration = false
 		if chain := c.chain; chain != nil && chain.transition != "" {
 			c.recordFailover(now, chain.names[chain.active], chain.transition, chain.transitionPreparedAt)
 			chain.transition = ""
@@ -261,8 +276,11 @@ func (c *controller) maintain(now time.Time, sample bool, previous status) bool 
 		previous.PID != 0 && previous.GuardIPv4 && previous.GuardIPv6 && previous.Capture == wantCapture &&
 		previous.ListenerGuard && previous.PolicyRouting && previous.Listeners && current.verifyRoute() == nil {
 		// A live selection applied by Restart keeps the existing guards and
-		// bypasses attemptStart, which normally clears this flag.
+		// bypasses attemptStart, which normally clears this flag. The observed
+		// plan is unchanged, so an explicit Start no longer needs migration
+		// permission either.
 		c.guardPending = false
+		c.allowLANMigration = false
 		return false
 	}
 	_ = c.attemptStart(now)

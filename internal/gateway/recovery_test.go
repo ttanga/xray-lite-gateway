@@ -31,8 +31,12 @@ func TestWatchdogStopAndShutdown(t *testing.T) {
 	if c.retryAt.IsZero() || c.failure == "" || c.backoff != 2*time.Second {
 		t.Fatal("unexpected child exit did not schedule a bounded retry")
 	}
+	c.allowLANMigration = true
 	if s, _ := c.execute(request{Schema: schema, Action: "stop"}); !s.OK || s.Desired || s.Recovering {
 		t.Fatalf("Stop did not cancel retry: %+v", s)
+	}
+	if c.allowLANMigration {
+		t.Fatal("Stop must revoke explicit LAN migration authorization")
 	}
 	if c.maintain(now.Add(time.Minute), true, status{}) || c.child != nil {
 		t.Fatal("Stop allowed automatic recovery")
@@ -56,6 +60,27 @@ func TestWatchdogStopAndShutdown(t *testing.T) {
 	c.boot = "after-reboot"
 	if paused, err := c.paused(); err != nil || paused {
 		t.Fatal("shutdown marker suppressed a future boot")
+	}
+}
+
+func TestLANPlanCleanupBoundary(t *testing.T) {
+	old := samplePlan()
+	next := old
+	next.Address = netip.MustParseAddr("192.0.2.4")
+	if planRequiresCleanup(old, next) {
+		t.Fatal("address-only changes must preserve the existing ingress plan")
+	}
+	next.Interface = "wlan1"
+	if !planRequiresCleanup(old, next) {
+		t.Fatal("interface changes must require full owned-plan cleanup")
+	}
+	if err := canMovePlan(old, next); err == nil {
+		t.Fatal("automatic recovery must not move interfaces without explicit Start")
+	}
+	next = old
+	next.Port++
+	if !planRequiresCleanup(old, next) {
+		t.Fatal("listener port changes must require full owned-plan cleanup")
 	}
 }
 

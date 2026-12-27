@@ -89,6 +89,7 @@ type controller struct {
 	llOwned, llUncertain    bool
 	apiListening            bool
 	desired, waitingNetwork bool
+	allowLANMigration       bool
 	guardPending            bool
 	suspended               bool
 	restartPending          bool
