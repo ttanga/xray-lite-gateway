@@ -128,6 +128,9 @@ func (c *controller) settings() (Settings, error) {
 	if err := s.validate(); err != nil {
 		return defaults(), err
 	}
+	// The selected upstream interface is runtime state. Always rediscover it
+	// from Android routing tables instead of pinning a possibly stale wlan name.
+	s.LAN.Interface = ""
 	return s, nil
 }
 
@@ -664,6 +667,8 @@ func (c *controller) configure(data []byte) error {
 	if err := s.validate(); err != nil {
 		return err
 	}
+	// Persist Auto, never the interface observed during a previous run.
+	s.LAN.Interface = ""
 	if s.LAN.Port == apiPort {
 		return errReservedPort
 	}
