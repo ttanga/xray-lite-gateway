@@ -261,6 +261,8 @@ func (c *controller) execute(req request) (status, bool) {
 		return s, false
 	case "configure":
 		err = c.configure(req.Data)
+	case "iwlan":
+		err = c.configureIWLAN(req.Data)
 	case "profile":
 		var input struct {
 			Name string `json:"name"`

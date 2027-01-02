@@ -66,6 +66,8 @@ type status struct {
 	PolicyRouting       bool                     `json:"policy_routing"`
 	Listeners           bool                     `json:"listeners"`
 	LowLatency          string                   `json:"low_latency"`
+	IWLAN               string                   `json:"iwlan,omitempty"`
+	IWLANReboot         bool                     `json:"iwlan_reboot_required,omitempty"`
 	Message             string                   `json:"message"`
 	EditLink            string                   `json:"edit_link,omitempty"`
 	ProfileLatencyMS    map[string]int64         `json:"profile_latency_ms"`
@@ -505,6 +507,7 @@ func (c *controller) report() status {
 		s.LastError = c.intentError
 	}
 	s.LowLatencyErr = c.lowLatencyError
+	s.IWLAN, s.IWLANReboot = c.iwlanStatus()
 	s.FailoverEvents = append(s.FailoverEvents, c.failoverEvents...)
 	if c.chain != nil {
 		s.RunningChain = c.chain.name

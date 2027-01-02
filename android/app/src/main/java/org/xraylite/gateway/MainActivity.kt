@@ -218,6 +218,7 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
             verticalArrangement = Arrangement.spacedBy(if (page == "Profiles") 6.dp else 14.dp)) {
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (screen.message.isNotBlank()) SelectionContainer { Text(screen.message) }
+            ForwardingHint(screen.message, status, page != "Settings") { page = "Settings" }
             if (!busy) when (screen.state) {
                 "setup_failed", "no_root" -> OutlinedButton(onClick = {
                     if (screen.retryUpdate) confirmation = Action.UPDATE
@@ -359,8 +360,10 @@ private fun GatewayScreen(root: RootClient, dark: Boolean, onThemeChange: (Boole
                         Switch(checked = dark, onCheckedChange = onThemeChange)
                     }
                     HorizontalDivider()
-                    if (status != null) NetworkSettings(status, !busy) { run(Action.CONFIGURE, it) }
-                    else Text("Connect to the local controller to continue.")
+                    if (status != null) {
+                        NetworkSettings(status, !busy) { run(Action.CONFIGURE, it) }
+                        IwlanSetting(status, !busy) { run(Action.IWLAN, JSONObject().put("disabled", it)) }
+                    } else Text("Connect to the local controller to continue.")
                 }
                 "Statistics" -> if (status != null) {
                     TrafficPanel(status, null)
@@ -756,6 +759,42 @@ private fun NetworkSettings(status: JSONObject, enabled: Boolean, submit: (JSONO
                     .put("destination", destination.trim()).put("port", lan?.optInt("port", 15080) ?: 15080)
             ))
         }, enabled = enabled && dirty) { Text("Save LAN settings") }
+    }
+}
+
+private const val iwlanLabel = "Disable IWLAN (carrier Wi-Fi calling)"
+
+@Composable
+private fun ForwardingHint(message: String, status: JSONObject?, showButton: Boolean, openSettings: () -> Unit) {
+    if ("requires IPv4 forwarding off" !in message) return
+    // Only phones with a Qualcomm modem service report this field.
+    val iwlan = status?.optString("iwlan").orEmpty()
+    if (iwlan.isBlank()) return
+    val disabled = iwlan == "disabled"
+    Text(when {
+        disabled && status?.optBoolean("iwlan_reboot_required") == true ->
+            "IWLAN is now disabled. Reboot the phone to apply the change, then start the gateway."
+        disabled ->
+            "IWLAN is already disabled, so something else keeps IPv4 forwarding on. Turn off the hotspot or USB tethering and try again."
+        else ->
+            "The phone's modem service keeps IPv4 forwarding on for carrier Wi-Fi calling. Open Settings, turn on \"$iwlanLabel\", then reboot the phone."
+    }, color = MaterialTheme.colorScheme.error)
+    if (!disabled && showButton) OutlinedButton(onClick = openSettings) { Text("Open Settings") }
+}
+
+@Composable
+private fun IwlanSetting(status: JSONObject, enabled: Boolean, submit: (Boolean) -> Unit) {
+    val iwlan = status.optString("iwlan")
+    if (iwlan.isBlank()) return
+    HorizontalDivider()
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Switch(checked = iwlan == "disabled", onCheckedChange = submit, enabled = enabled)
+        Text(iwlanLabel)
+    }
+    Text("Turn on if the gateway does not start because IPv4 forwarding is on. Carrier Wi-Fi calling will stop working. Takes effect after a phone reboot.",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (status.optBoolean("iwlan_reboot_required")) {
+        Text("Reboot the phone to apply this change.", color = MaterialTheme.colorScheme.error)
     }
 }
 

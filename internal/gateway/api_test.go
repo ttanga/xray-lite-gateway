@@ -53,6 +53,8 @@ func TestLocalAPI(t *testing.T) {
 		{"POST", "/v1/cleanup", token, "", 404},
 		{"POST", "/v1/exec", token, "", 404},
 		{"POST", "/v1/select", token, "", 400},
+		{"POST", "/v1/iwlan", token, "", 400},
+		{"GET", "/v1/iwlan", token, "", 405},
 		{"POST", "/v1/import", token, strings.Repeat("a", maxJSON+1), 413},
 		{"GET", "/v1/status", token, "", 200},
 		{"POST", "/v1/start", token, "", 200},

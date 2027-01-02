@@ -19,8 +19,11 @@ APK сначала открывает соединение и запрашива
 | POST | `/v1/select` | JSON `{"name":"home","chain":true}` для выбора цепочки. Поле `"apply":true` сразу применяет выбор |
 | POST | `/v1/chains` | JSON `{"name":"home","profiles":["primary","backup"]}` для создания или обновления порядка |
 | POST | `/v1/settings` | Объект `settings` из ответа статуса с изменёнными полями. `autostart` управляет Magisk |
+| POST | `/v1/iwlan` | JSON `{"disabled":true}`. Отключает IWLAN в модемной службе Qualcomm, применяется после перезагрузки телефона |
 
 Результат команды возвращается с HTTP 200, `ok` и `message`. HTTP 401 означает ошибку авторизации, 404 — неизвестный путь, 405 — неверный метод, 413 — превышение лимита, 503 — Controller занят или завершает работу. `desired_running`, `controller`, `api_listening`, `xray_pid`, `waiting_network`, `recovering` и `last_error` различают намерение, текущую готовность и восстановление. `gateway_version`, `xray_version` и `api_version` показывают установленные версии. Профиль, который сейчас использует Xray, указан в `running_profile`.
+
+Поле `iwlan` со значением `enabled` или `disabled` есть только на телефонах с `/vendor/bin/netmgrd` и свойством `persist.vendor.data.iwlan.enable`. `iwlan_reboot_required: true` означает, что значение изменено, но телефон ещё не перезагружен.
 
 Цепочка содержит упорядоченный непустой список существующих уникальных профилей. Можно сохранить до 32 цепочек. Поле `chains` сопоставляет именам цепочек списки профилей. Поля `running_chain` и `running_profile` описывают применённую конфигурацию. `stored_profile` содержит сохранённый одиночный профиль, даже когда выбрана цепочка.
 
