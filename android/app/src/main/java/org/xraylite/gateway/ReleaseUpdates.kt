@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
@@ -33,8 +34,20 @@ private fun connection(url: String): HttpsURLConnection {
 }
 private fun readSmall(url: String): String {
     val c = connection(url)
-    try { return c.inputStream.use { String(it.readNBytes(1024 * 1024), Charsets.UTF_8) } }
-    finally { c.disconnect() }
+    try {
+        // InputStream.readNBytes(int) requires API 33, while minSdk is lower.
+        val limit = 1024 * 1024
+        val body = ByteArrayOutputStream()
+        c.inputStream.use { input ->
+            val buffer = ByteArray(8192)
+            while (body.size() < limit) {
+                val n = input.read(buffer, 0, minOf(buffer.size, limit - body.size()))
+                if (n < 0) break
+                body.write(buffer, 0, n)
+            }
+        }
+        return String(body.toByteArray(), Charsets.UTF_8)
+    } finally { c.disconnect() }
 }
 private fun latest(): Release {
     val json = JSONObject(readSmall("https://api.github.com/repos/ttanga/xray-lite-gateway/releases/latest"))
